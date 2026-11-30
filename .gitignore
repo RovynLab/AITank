@@ -75,3 +75,5 @@ data/config_local.json
 *.zst
 petcar/logs/
 petcar/photos/
+aitank_clean.png
+aitank_verify.png
