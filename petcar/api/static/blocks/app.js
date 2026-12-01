@@ -28,6 +28,28 @@
       throw new Error('Blockly 资源加载失败，请检查 static/blocks/vendor/blockly');
     }
 
+    // --- 单控制者锁: 积木页也是写操作, 必须先 claim 控制权 ---
+    try {
+      const r = await fetch('/api/claim');
+      const j = await r.json();
+      if (j.ok) {
+        appendLog({ ts: nowText(), level: 'info', text: '✅ 已获得小车控制权' });
+      } else {
+        appendLog({ ts: nowText(), level: 'warn', text: '⚠️ 控制权获取失败: ' + (j.msg || '请刷新页面重试') });
+      }
+    } catch (e) {
+      appendLog({ ts: nowText(), level: 'warn', text: '⚠️ claim 网络错误: ' + e.message });
+    }
+    // 启动心跳 (dashboard 是 30s 间隔, 这里一致)
+    setInterval(async () => {
+      try {
+        const r = await fetch('/api/heartbeat');
+        if (r.status === 403) {
+          appendLog({ ts: nowText(), level: 'warn', text: '🚫 控制权已被其他浏览器夺走' });
+        }
+      } catch (e) {}
+    }, 30000);
+
     schema = await fetch('/api/blocks/schema').then((r) => r.json());
     const define = (Blockly.common && Blockly.common.defineBlocksWithJsonArray)
       ? Blockly.common.defineBlocksWithJsonArray.bind(Blockly.common)
@@ -765,12 +787,17 @@
     let wsGen = null;
     try { wsGen = workspace.getGenerator('Python'); } catch (e) { wsGen = null; }
     if (!wsGen) {
-      // 如果 workspace 还没有 Python 生成器，给它装一个
-      wsGen = new (Blockly.PythonGenerator || Blockly.Python)();
+      // Blockly v11+: python_compressed.js 把【已实例化的】pythonGenerator
+      // 挂到 Blockly.Python，不能再 new。workspace.setGenerator 接受实例。
+      // 如果 workspace 还没有 Python 生成器，就把现成实例塞进去。
+      wsGen = Blockly.Python || Blockly.PythonGenerator;
+      if (typeof wsGen === 'function') {
+        wsGen = new wsGen();   // 兜底：极少数版本 Blockly.Python 是 class
+      }
       try { workspace.setGenerator('Python', wsGen); } catch (e) { /* ignore */ }
     }
     // 把 forBlock 字典合并（不覆盖已注册的）
-    if (wsGen.forBlock) {
+    if (wsGen && wsGen.forBlock) {
       for (const key in P.forBlock) {
         if (!wsGen.forBlock[key]) wsGen.forBlock[key] = P.forBlock[key];
       }

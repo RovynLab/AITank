@@ -50,6 +50,98 @@ header {
 }
 .header-title { font-size: 20px; font-weight: 700; letter-spacing: .5px; }
 .header-title .paw { color: var(--accent); }
+
+/* ===== 语音模式遮罩层 (全屏 + 左视频 / 右日志) ===== */
+.voice-mask {
+  position: fixed; inset: 0; z-index: 9998;
+  background: #0d1117;
+  display: none; flex-direction: column;
+}
+.voice-mask.show { display: flex; animation: fadeIn .2s; }
+@keyframes fadeIn { from { opacity: 0; } }
+
+/* 顶部控制条 */
+.voice-mask-bar {
+  flex-shrink: 0;
+  padding: 14px 28px;
+  background: #161b22;
+  border-bottom: 1px solid #30363d;
+  display: flex; align-items: center; gap: 16px;
+}
+.voice-mask-bar h2 { margin: 0; font-size: 18px; color: #fff; display:flex; align-items:center; gap:10px; }
+.voice-mask-bar .dot-live {
+  display: inline-block; width: 10px; height: 10px; border-radius: 50%;
+  background: #ff5252; animation: pulse-live 1.2s infinite;
+}
+@keyframes pulse-live {
+  0%,100% { box-shadow: 0 0 0 0 rgba(255,82,82,.7); }
+  50% { box-shadow: 0 0 0 8px rgba(255,82,82,0); }
+}
+.voice-mask-bar .hint { font-size: 13px; color: #8b949e; }
+.voice-mask-bar .close-btn {
+  margin-left: auto; padding: 8px 20px; font-size: 13px;
+  background: #da3633; color: #fff; border: none; border-radius: 6px;
+  cursor: pointer; font-weight: 600;
+}
+.voice-mask-bar .close-btn:hover { background: #f85149; }
+
+/* 下方左右分栏 */
+.voice-mask-body {
+  flex: 1; min-height: 0;
+  display: flex; gap: 1px;
+  background: #30363d;  /* gap 颜色做分隔线 */
+}
+.voice-mask-body > * { background: #0d1117; }
+
+/* 左: 视频 */
+.voice-video-pane {
+  flex: 3; min-width: 0;
+  display: flex; flex-direction: column;
+  padding: 12px;
+}
+.voice-video-pane .pane-title {
+  font-size: 12px; color: #8b949e; padding: 4px 4px 8px;
+  border-bottom: 1px solid #21262d; margin-bottom: 10px;
+}
+.voice-video-wrap {
+  flex: 1; min-height: 0;
+  display: flex; align-items: center; justify-content: center;
+  background: #0d1117; overflow: hidden;
+  position: relative;
+}
+.voice-video-wrap img {
+  width: 100%; height: 100%;
+  object-fit: cover;  /* 填满容器, 裁剪边缘消除黑边 */
+}
+.voice-video-off {
+  color: #484f58; font-size: 14px; text-align: center;
+  padding: 20px;
+}
+
+/* 右: 日志 */
+.voice-log-pane {
+  flex: 2; min-width: 0;
+  display: flex; flex-direction: column;
+  padding: 12px;
+}
+.voice-log-pane .pane-title {
+  font-size: 12px; color: #8b949e; padding: 4px 4px 8px;
+  border-bottom: 1px solid #21262d; margin-bottom: 10px;
+  display: flex; justify-content: space-between; align-items: center;
+}
+.voice-log-pane .filter-tag {
+  font-size: 11px; padding: 2px 8px; border-radius: 4px;
+  background: #21262d; color: #79c0ff;
+}
+.voice-log-console {
+  flex: 1; min-height: 0; overflow-y: auto;
+  background: #06090d; border-radius: 8px; padding: 10px 14px;
+  font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
+  font-size: 12px; line-height: 1.7;
+  border: 1px solid #21262d;
+}
+.voice-log-console::-webkit-scrollbar { width: 6px; }
+.voice-log-console::-webkit-scrollbar-thumb { background: #30363d; border-radius: 99px; }
 .conn { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--muted); }
 .dot { width:9px; height:9px; border-radius:50%; background: var(--danger); transition: background .3s; }
 .dot.on { background: var(--accent); animation: pulse 2s infinite; }
@@ -504,8 +596,37 @@ input[type=range]::-webkit-slider-thumb {
     <div class="header-title"><span class="paw">🐾</span> AITank · 中控面板</div>
     <div class="conn"><span class="dot" id="conn-dot"></span><span id="conn-text">连接中…</span></div>
     <button class="btn ghost" onclick="openCfg()">⚙️ 设置</button>
-    <a class="btn ghost" href="/blocks" style="text-decoration:none;display:inline-flex;align-items:center;justify-content:center;">AITank 积木编程</a>
+    <a class="btn ghost" href="/blocks" style="text-decoration:none;display:inline-flex;align-items:center;justify-content:center;">🧩 积木编程</a>
   </header>
+
+  <!-- 语音模式遮罩层 (全屏 + 左视频 / 右日志) -->
+  <div class="voice-mask" id="voice-mask">
+    <!-- 顶部控制条 -->
+    <div class="voice-mask-bar">
+      <h2><span class="dot-live"></span>🎙 语音对讲</h2>
+      <span class="hint" id="voice-hint">正在启动…</span>
+      <button class="close-btn" onclick="toggleVoiceMode(false)">⏹ 结束语音对讲</button>
+    </div>
+    <!-- 左右分栏 -->
+    <div class="voice-mask-body">
+      <!-- 左: 视频流 -->
+      <div class="voice-video-pane">
+        <div class="pane-title">📷 实时画面 <span style="color:#484f58">MJPEG · 15fps</span></div>
+        <div class="voice-video-wrap">
+          <div class="voice-video-off" id="voice-video-off">视频加载中…</div>
+          <img id="voice-video-img" style="display:none" alt="">
+        </div>
+      </div>
+      <!-- 右: 实时日志 -->
+      <div class="voice-log-pane">
+        <div class="pane-title">
+          <span>📜 语音链路日志</span>
+          <span class="filter-tag">mode/asr/llm/tts/skill</span>
+        </div>
+        <div class="voice-log-console" id="voice-log"></div>
+      </div>
+    </div>
+  </div>
 
   <!-- ===== 视频 ===== -->
   <div class="card" id="card-video">
@@ -731,24 +852,19 @@ input[type=range]::-webkit-slider-thumb {
     <div class="divider"></div>
 
     <div class="sec-head">
-      <span class="sec-title">🧪 全链路自检</span>
-      <span class="tag">麦克风 → 识别 → 回答 → 喇叭，一次跑通</span>
+      <span class="sec-title">🎙 语音模式</span>
+      <span class="tag">让小车进入语音对讲状态，自动识别并回答</span>
     </div>
-    <div class="sec-hint">小车先说一句，你回它一句，它识别后再语音回答。用来确认整条语音链路都正常，测试前请确认喇叭和麦克风已插好。</div>
-    <div class="chat-row" style="align-items:center;flex-wrap:wrap">
-      <button class="btn" id="btn-voice-test" onclick="voiceTest()">开始自检</button>
-      <div class="steps" id="vt-steps">
-        <span class="step" data-i="0">① 小车说话</span>
-        <span class="step" data-i="1">② 你说话</span>
-        <span class="step" data-i="2">③ 识别</span>
-        <span class="step" data-i="3">④ 回答</span>
+    <div class="sec-hint">开启后，小车进入语音模式 —— VoiceIO 后台线程开始监听，你直接对小车说话即可，它会识别、问大模型、再语音回答。面板上的其他按钮（底盘/云台/表情/技能）会被自动停用。<br>关闭后自动回到面板模式。整个语音对话的 ASR/LLM/TTS 全链路日志会持续写到下方的日志面板。</div>
+    <div class="chat-row" style="align-items:center;flex-wrap:wrap;gap:16px">
+      <button class="btn" id="btn-voice-mode" onclick="toggleVoiceMode(true)" style="font-size:15px;padding:10px 24px;">
+        🎙 开启语音对讲
+      </button>
+      <div style="font-size:12px;color:var(--muted);line-height:1.6">
+        💡 提示：开启后会自动弹出遮罩层，关闭遮罩或点按钮即可结束<br>
+        📋 所有语音交互的细节（识别耗时/LLM 调用/回答耗时）都在下方日志面板
       </div>
     </div>
-    <div class="voice-out" id="voice-test-out"></div>
-    <details class="voice-detail" id="vt-detail" style="display:none">
-      <summary>技术细节（拾音时长 / 峰值 / 阈值 / 置信度）</summary>
-      <div id="vt-detail-body"></div>
-    </details>
   </div>
 
   <!-- ===== 日志 ===== -->
@@ -870,16 +986,169 @@ function tryReclaim() {
   });
 }
 
-// api() 封装: fetch + json + stolen 拦截
+// api() 封装: fetch + json + stolen 拦截 + mode_restricted 提示
 const api = (url, opts) => fetch(url, opts).then(r => {
   if (r.status === 403) {
     return r.json().then(j => {
       if (j && j.error === 'controller_stolen') _markStolen();
+      if (j && j.error === 'mode_restricted') {
+        toast('⚠️ ' + (j.note || '当前模式下该接口不可用'));
+      }
       return j;
     });
   }
   return r.json();
 });
+
+/* ---------- 语音模式开关 ---------- */
+let _voiceModeActive = false;
+let _voiceLogTimer = null;   // 遮罩层内日志轮询
+let _voiceLogLastId = 0;
+let _videoTag = null;        // 标记原来面板里的视频流是否被我关掉了
+
+// 过滤掉哪些日志 kind 在遮罩层里不显示
+const VOICE_LOG_KINDS = new Set(['mode','asr','llm','tts','skill','voice','chat','sys']);
+
+async function toggleVoiceMode(enable) {
+  const btn = $('btn-voice-mode');
+
+  if (enable && !_voiceModeActive) {
+    btn.disabled = true; btn.textContent = '⏳ 正在启动…';
+    $('voice-hint').textContent = '⏳ 正在切换到语音模式…';
+    try {
+      const d = await api('/api/mode', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({mode:'voice'})
+      });
+      if (!d || !d.ok) throw new Error(d && d.error || '切换失败');
+
+      _voiceModeActive = true;
+      btn.textContent = '⏹ 结束语音对讲';
+      btn.disabled = false;
+      $('voice-mask').classList.add('show');
+      $('voice-hint').textContent = '⏳ 正在打开摄像头…';
+
+      // 1. 确保摄像头打开 + 启动遮罩层里的视频流
+      try { await api('/api/camera/open', {method:'POST'}); } catch(e){}
+      // 摄像头启动需要几百 ms, 稍等一下再拉流
+      await new Promise(r => setTimeout(r, 500));
+      _startVoiceVideo();
+
+      // 2. 轮询日志初始 ID + 启动日志轮询
+      try {
+        const init = await api('/api/logs?n=1');
+        _voiceLogLastId = (init.logs && init.logs[0]) ? init.logs[0].id : 0;
+      } catch (e) { _voiceLogLastId = 0; }
+      _startVoiceLogPolling();
+
+      // 3. 播放欢迎词
+      $('voice-hint').textContent = '🎤 正在播放欢迎词…';
+      try {
+        await api('/api/tts', {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({text:'你好，我是小坦，我们来聊聊天吧'})
+        });
+        $('voice-hint').textContent = '✅ 就绪 —— 直接对小车说话';
+      } catch (e) {
+        $('voice-hint').textContent = '⚠️ 欢迎词播放失败，但可以正常说话';
+      }
+
+      toast('🎙 语音对讲已开启 —— 直接对小车说话');
+    } catch (e) {
+      _voiceModeActive = false;
+      btn.disabled = false; btn.textContent = '🎙 开启语音对讲';
+      $('voice-mask').classList.remove('show');
+      toast('开启失败: ' + e.message, true);
+    }
+  } else if (!enable && _voiceModeActive) {
+    // 关闭: 乐观更新 UI
+    _voiceModeActive = false;
+    btn.textContent = '🎙 开启语音对讲';
+    btn.disabled = false;
+    $('voice-mask').classList.remove('show');
+    _stopVoiceVideo();
+    _stopVoiceLogPolling();
+    toast('语音对讲已结束');
+    try {
+      await api('/api/mode', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({mode:'panel'})
+      });
+    } catch (e) {
+      toast('⚠️ 后台切面板失败, 请刷新页面', true);
+    }
+  }
+}
+
+/* ---------- 遮罩层内视频流 ---------- */
+function _startVoiceVideo() {
+  const img = $('voice-video-img');
+  const off = $('voice-video-off');
+  // 断开原来的 MJPEG (避免后端踢掉活跃连接后前端还在占)
+  // 新请求进来后端 video_feed 会自动踢旧连接
+  img.style.display = 'none';
+  off.style.display = 'block';
+  off.textContent = '视频加载中…';
+  // 加时间戳防浏览器缓存旧流
+  img.src = '/api/video_feed?t=' + Date.now();
+  img.onload = () => {
+    img.style.display = 'block';
+    off.style.display = 'none';
+  };
+  img.onerror = () => {
+    off.textContent = '📷 摄像头未开启或连接失败';
+    img.style.display = 'none';
+    off.style.display = 'block';
+  };
+}
+
+function _stopVoiceVideo() {
+  const img = $('voice-video-img');
+  if (img) {
+    img.onload = null;
+    img.onerror = null;
+    img.src = '';   // 置空 src 立刻断开 MJPEG 连接
+  }
+}
+
+/* ---------- 遮罩层内嵌日志轮询 ---------- */
+function _startVoiceLogPolling() {
+  const box = $('voice-log');
+  box.innerHTML = '';
+  _voiceLogLastId = 0;
+  if (_voiceLogTimer) clearInterval(_voiceLogTimer);
+
+  _voiceLogTimer = setInterval(() => {
+    if (!_voiceModeActive) return;
+    api('/api/logs?n=100').then(d => {
+      const news = (d.logs||[]).filter(l =>
+        l.id > _voiceLogLastId && VOICE_LOG_KINDS.has(l.kind)
+      );
+      if (!news.length) return;
+      _voiceLogLastId = news[news.length-1].id;
+      news.forEach(l => {
+        const div = document.createElement('div');
+        div.className = 'log-line';
+        div.innerHTML = `<span class="lt">${l.ts}</span>${kindTag(l.kind)}<span>${l.msg}</span>`;
+        box.appendChild(div);
+      });
+      while (box.children.length > 200) box.removeChild(box.firstChild);
+      box.scrollTop = box.scrollHeight;
+      // 同步更详细的 hint
+      const last = news[news.length - 1];
+      if (last.kind === 'mode' && last.msg.includes('start VoiceIO')) {
+        $('voice-hint').textContent = '🎤 VoiceIO 已启动 —— 正在等你说话';
+      }
+    }).catch(()=>{});
+  }, 600);
+}
+
+function _stopVoiceLogPolling() {
+  if (_voiceLogTimer) {
+    clearInterval(_voiceLogTimer);
+    _voiceLogTimer = null;
+  }
+}
 
 /* ---------- Toast ---------- */
 function toast(msg, err=false) {

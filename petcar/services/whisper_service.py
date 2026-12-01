@@ -122,12 +122,16 @@ async def transcribe(
         text = "".join(s.text for s in segs).strip()
         elapsed = time.time() - t0
 
-        # 置信度过滤（跟 asr.py 保持一致）
+        # 置信度过滤
+        # tiny 模型 avg_logprob 普遍较低 (约 -1.2 ~ -1.8), 放宽到 -1.8;
+        # small/base 模型会高一些 (-0.5 ~ -1.0), 保持 -1.0 阈值过严
         avg_logprob = None
         if segs:
             avg_logprob = sum(s.avg_logprob for s in segs) / len(segs)
-            if avg_logprob < -1.0:
-                print(f"[WhisperService] 置信度低 ({avg_logprob:.2f}), "
+            # tiny 模型放宽置信度阈值到 -1.8, 否则有效识别会被大量丢弃
+            _conf_threshold = -1.8
+            if avg_logprob < _conf_threshold:
+                print(f"[WhisperService] 置信度低 ({avg_logprob:.2f} < {_conf_threshold}), "
                       f"忽略: {text[:30]}", flush=True)
                 text = ""
 

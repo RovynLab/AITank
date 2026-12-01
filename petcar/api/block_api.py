@@ -26,6 +26,7 @@ import time
 
 from flask import jsonify, request, send_file
 
+from petcar.core.mode import Mode, mode_mgr
 from ..blocks.catalog import get_schema
 from ..blocks.compiler import CompileError
 from ..blocks.service import BusyError
@@ -103,6 +104,11 @@ def register_block_api(app, service, pid_tracker=None):
     @app.route("/blocks")
     @app.route("/blocks/")
     def blocks_page():
+        # 进入积木页面 → 自动切到编程模式 (停 VoiceIO)
+        try:
+            mode_mgr.switch(Mode.BLOCK)
+        except Exception as e:
+            print(f"[blocks_page] mode switch warn: {e}")
         return send_file(
             os.path.join(app.static_folder, "blocks", "index.html"))
 

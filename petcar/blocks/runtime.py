@@ -149,8 +149,14 @@ class BlockRuntime:
             # 兼容不返回线程的旧实现：退回按估算时长等待
             return est
         # 合成（联网 1~2s）+ 播放的总宽限
+        # 每次循环都检查 _stop_requested —— 积木程序 stop_tts() 会设它,
+        # 让解释器能在 say() 里快速感知到停止信号
         deadline = time.monotonic() + est + 12.0
         while worker.is_alive() and time.monotonic() < deadline:
+            if getattr(self.tts, '_stop_requested', None) is not None:
+                if self.tts._stop_requested.is_set():
+                    # 上层 stop_tts() 已打断 TTS, 我们立刻返回让解释器走 _check() 抛 Cancelled
+                    return 0.0
             worker.join(0.05)
         return 0.0
 

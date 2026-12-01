@@ -80,6 +80,8 @@ class VoiceIO:
         _log("voice", "🎙 语音主循环就绪, 等你说话...")
 
         _paused_since = 0.0   # 记录 asr.paused 什么时候开始的, 超时自动恢复
+        _consecutive_fail = 0  # 连续识别失败计数 (whisper 超时 / 没听清)
+
         while self._running:
             # TTS 还在播 / 面板正在做对话测试时不要收音
             stuck_start = None   # 记录卡在 tts_speaking 的起点时间
@@ -132,15 +134,31 @@ class VoiceIO:
             if text is None:
                 # 可能的原因:
                 #   a) 面板点了麦克风 → abort_listen → listen 被打断 → 返回 None
-                #   b) VAD 等了 15s 没听到人声 → 真没听清
+                #   b) whisper 服务超时 / VAD 等了 15s 没听到人声 → 真没听清
                 # 区分方法: 用 asr._last_aborted 标志 (在 asr.listen() 内部被 abort 时设 True)
                 if getattr(self.asr, '_last_aborted', False):
+                    _consecutive_fail = 0
                     _log("asr", f"🔇 被面板打断, 让出麦克风 ({asr_ms}ms)")
                     # 给 Flask 的 asr_once 一点时间完全跑完 release()
                     # 让 paused 检查有机会拦住下一轮
                     time.sleep(0.5)
                     continue
-                _log("asr", f"没听清 ({asr_ms}ms), 再来一次")
+
+                _consecutive_fail += 1
+                # 根据耗时判断是 whisper 超时还是 VAD 没检测到人声
+                # whisper HTTP 超时 30s + VAD 录音 ≤ 15s → 总耗时通常 > 30s
+                is_whisper_timeout = asr_ms > 25000
+                if is_whisper_timeout:
+                    _log("asr", f"⚠️ 识别服务响应慢 ({asr_ms}ms), 服务可能过载")
+                elif _consecutive_fail >= 2:
+                    # 连续多次真没听清才打印, 避免刷屏
+                    _log("asr", f"没听清 ({asr_ms}ms), 请再说一次")
+
+                # 连续 3 次失败 → 暂停一会再试, 避免死循环
+                if _consecutive_fail >= 3:
+                    _log("asr", "👂 连续没听清, 休息 3 秒再听...")
+                    time.sleep(3.0)
+                    _consecutive_fail = 0
                 continue
             text = text.strip()
             if not text:

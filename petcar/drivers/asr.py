@@ -361,7 +361,7 @@ class ASRDriver:
                         url,
                         files={"audio": ("petcar_asr.wav", f, "audio/wav")},
                         data={"language": config.WHISPER_LANG},
-                        timeout=30,    # 单次识别不会太长
+                        timeout=15,    # 树莓派 CPU 上 whisper small 模型约 5-15s, 超了就换 tiny
                     )
                 whisper_ms = int((time.time() - whisper_t0) * 1000)
                 if r.status_code == 200:
@@ -392,8 +392,16 @@ class ASRDriver:
                 self._service_ok = False
                 return None
             except requests.Timeout:
-                print(f"[ASR] whisper_service 超时 (30s)")
-                _log("asr", f"❌ whisper 超时 (30s)")
+                print(f"[ASR] whisper_service 超时 (15s)")
+                _log("asr", f"❌ whisper 超时 (15s)")
+                # 超时后主动做健康检查, 如果服务卡了标记 _service_ok=False
+                try:
+                    h = requests.get(config.WHISPER_SERVICE_URL.rstrip("/") + "/health",
+                                     timeout=2)
+                    if not h.json().get("loaded"):
+                        self._service_ok = False
+                except Exception:
+                    self._service_ok = False
                 return None
             except Exception as e:
                 print(f"[ASR] 识别请求异常: {e}")

@@ -44,6 +44,9 @@ import threading
 from collections import deque
 from typing import Any
 
+# 三模式互斥管理器 (全局单例)
+from petcar.core.mode import Mode, mode_mgr
+
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(os.path.dirname(_HERE))
 if _ROOT not in sys.path:
@@ -114,6 +117,7 @@ def _sys_stats() -> dict:
 def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
                mood_engine=None, tts=None, asr=None, skill_manager=None,
                block_service=None, action_player=None, pid_tracker=None,
+               voice=None,
                init_status_ref: dict | None = None,
                loading_html: str | None = None):
     """
@@ -144,6 +148,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
         "camera": camera, "mood_engine": mood_engine,
         "tts": tts, "asr": asr, "skill_manager": skill_manager,
         "block_service": block_service, "action_player": action_player,
+        "voice": voice,
     }
     # 使用模块级共享日志单例
     shared_log.add("sys", "Flask 已启动")
@@ -183,8 +188,8 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
 
     def _is_write_path(path, method):
         """判断当前请求是否是会动硬件/改状态的写操作"""
-        # bypass 只对 GET 方法生效; 但 claim/heartbeat/takeover 必须匿名可访问
-        if path in ("/api/claim", "/api/heartbeat"):
+        # bypass 只对 GET 方法生效; 但 claim/heartbeat/takeover/mode 切换必须匿名可访问
+        if path in ("/api/claim", "/api/heartbeat", "/api/mode"):
             return False  # POST 也放行, 否则鸡生蛋死循环
         if path in _OWNER_BYPASS_PATHS and method == "GET":
             return False
@@ -230,6 +235,34 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
             return jsonify(err), status
         return None
 
+    # 三模式互斥拦截: 把不属于当前模式的写操作路由拒掉
+    # 注意: 只拦写操作 (POST/PUT/DELETE), GET 全部放行 —— 这样日志/状态/配置查看不受模式限制
+    _MODE_BLOCKED_PREFIXES = {
+        Mode.PANEL: (),  # panel 下所有写操作放行
+        Mode.BLOCK: ("/api/base/", "/api/emotion", "/api/skill/run", "/api/estop",
+                     "/api/ptz", "/api/action", "/api/voice_test", "/api/asr/once"),
+        Mode.VOICE: ("/api/base/", "/api/emotion", "/api/skill/run", "/api/ptz",
+                     "/api/action", "/api/blocks/"),
+    }
+
+    @app.before_request
+    def _mode_gate():
+        import flask
+        if flask.request.method == "GET":
+            return None  # GET 全放行
+        path = flask.request.path.rstrip("/") or "/"
+        cur_mode = mode_mgr.mode
+        blocked = _MODE_BLOCKED_PREFIXES.get(cur_mode, ())
+        for prefix in blocked:
+            if path.startswith(prefix.rstrip("/")):
+                return jsonify({
+                    "ok": False,
+                    "error": "mode_restricted",
+                    "mode": cur_mode.value,
+                    "note": f"当前是 {cur_mode.value} 模式, 该接口在本模式下不可用, 请先切换到对应模式",
+                }), 403
+        return None
+
     @app.route("/api/claim")
     def claim_api():
         """当前浏览器抢占为控制者。重复调用只更新心跳, 不踢自己。"""
@@ -267,9 +300,6 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
                 return jsonify({"ok": False, "error": "controller_stolen"}), 403
             _OWNER["last_ts"] = time.time()
         return jsonify({"ok": True})
-
-    # ====== 控制者专属踢下视频流 ======
-    # (已在 video_feed / camera_close 里处理 stop_event, 这里 owner stolen 时也顺带停)
 
     # 从 app.config 热取模块（支持 lazy 启动后注入）
     def _mod(name):
@@ -487,17 +517,59 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
             "tag": "color",
             "color": (0, 220, 220),
             "enabled": False,
-            # 积木运行中优先用 PerceptionCache 的颜色块; 否则用 HSV 实时检测
-            "detect": lambda frame: (
-                [(int(b["box"][0]), int(b["box"][1]),
-                  int(b["box"][2]), int(b["box"][3]), float(b["area"]))
-                 for b in (_recent_color_boxes() or [])]
-                or [(x, y, w, h, s)
-                    for x, y, w, h, s, _ in detect_color(frame, cc.get_custom())]
-            ),
+            # detect 返回 [(x,y,w,h,score,label)] — label 是具体颜色名
+            "detect": lambda frame: _detect_color_with_label(frame),
         }
-        # helper: 从 PerceptionCache 拿最近颜色块位置
+        # 颜色 key → 中文名映射
+        _color_label_map = {
+            "red": "红色", "orange": "橙色", "yellow": "黄色",
+            "green": "绿色", "cyan": "青色", "blue": "蓝色",
+            "purple": "紫色", "custom": "自定义",
+        }
+
+        def _detect_color_with_label(frame):
+            """颜色 annotator: 返回带 label 的检测结果。
+            积木运行时 → 只检测积木指定颜色, 每个框带颜色名;
+            面板手动开启时 → 检测面板 custom 颜色, 标签为 "自定义"。"""
+            # 1) 积木运行中 → 按 needed_colors 过滤
+            needed = set()
+            if block_service is not None and block_service.is_running():
+                runner = getattr(block_service, '_runner', None)
+                if runner is not None:
+                    needed = set((runner.ir or {}).get("used_colors") or [])
+
+            if needed:
+                # 分别检测每个需要的颜色 key
+                from ..drivers.detectors import detect_color
+                import cv2
+                hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+                results = []
+                for key in needed:
+                    cfg = cc.get_cfg(key)
+                    boxes = detect_color(frame, cfg, hsv=hsv)
+                    for x, y, w, h, s, _ in boxes:
+                        label = _color_label_map.get(key, key)
+                        results.append((int(x), int(y), int(w), int(h), float(s), label))
+                return results
+
+            # 2) 面板模式 → 用 PerceptionCache (已过滤 needed_colors = {custom})
+            boxes = _recent_color_boxes()
+            if boxes:
+                return [(int(b["box"][0]), int(b["box"][1]),
+                         int(b["box"][2]), int(b["box"][3]), float(b["area"]),
+                         b.get("label", "自定义"))
+                        for b in boxes]
+            # 3) 兜底 → 面板 custom HSV 实时检测
+            try:
+                from ..drivers.detectors import detect_color
+                return [(int(x), int(y), int(w), int(h), float(s), "自定义")
+                        for x, y, w, h, s, _ in detect_color(frame, cc.get_custom())]
+            except Exception:
+                return []
+
         def _recent_color_boxes():
+            """从 PerceptionCache 拿最近颜色块位置 + 颜色 label。
+            积木运行时 needed_colors 里的颜色; 否则所有可见颜色。"""
             try:
                 if block_service is None: return []
                 cache = getattr(block_service, 'runtime', None)
@@ -508,7 +580,11 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
                 colors = snap.get('colors', {}) if snap else {}
                 for key, info in colors.items():
                     if info.get('visible') and info.get('box'):
-                        out.append({'box': info['box'], 'area': info.get('area', 0)})
+                        out.append({
+                            'box': info['box'],
+                            'area': info.get('area', 0),
+                            'label': _color_label_map.get(key, key),
+                        })
                 return out
             except Exception:
                 return []
@@ -792,41 +868,36 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
         return jsonify({"count": 0})
 
     # ========== /api/video_feed (MJPEG) ==========
-    # 单活跃连接策略: 控制面板只一个人用, 新请求进来踢掉旧连接, 省 CPU 也避免重复日志
-    _feed_stop_event = None       # 当前活跃连接的停止信号 (None = 无活跃连接)
-    _feed_timeout_logged = False  # 摄像头关闭期间是否已打过超时日志 (避免 N 条重复)
+    # 多路并发策略: 主面板 + Voice 遮罩层各自独立请求, 互不影响.
+    # CameraDriver.latest_frame() 线程安全, 多路消费者只读副本, 无锁竞争.
+    # camera.close() 时通过全局 _camera_closed_event 让所有活跃流立即退出.
+    _camera_closed_event = threading.Event()  # camera.close() 时 set, 让所有 gen() 退出
+    _feed_timeout_logged = False              # 摄像头关闭期间是否已打过超时日志
 
     @app.route("/api/video_feed")
     def video_feed():
-        nonlocal _feed_stop_event
         nonlocal _feed_timeout_logged
         if camera is None:
             return jsonify({"error": "camera 未连接"}), 503
 
-        # 踢掉旧连接: 让上一个 gen() 立刻退出, 不等 15s 超时
-        if _feed_stop_event is not None:
-            _feed_stop_event.set()
-
-        stop_event = threading.Event()
-        _feed_stop_event = stop_event
+        # 每次新请求都清掉全局关闭信号 (意味着用户又打开/重连摄像头了)
+        _camera_closed_event.clear()
 
         def gen():
             import cv2
-            global _feed_timeout_logged
+            nonlocal _feed_timeout_logged
             # 摄像头是懒打开的: 视频流请求时确保已打开
             if not getattr(camera, "is_open", camera.cap is not None):
                 try:
                     camera.open()
                 except Exception as e:
                     shared_log.add("sys", f"摄像头打开失败: {e}")
-            # 摄像头重开后重置超时日志标记
             _feed_timeout_logged = False
             last_frame_at = time.time()
             try:
                 while True:
-                    # 被新连接接管 → 主动退出
-                    if stop_event.is_set():
-                        shared_log.add("sys", "视频流被新连接接管")
+                    # camera.close() 被调 → 全局事件 set → 所有流立即退出
+                    if _camera_closed_event.is_set():
                         return
                     frame = camera.latest_frame() if hasattr(camera, "latest_frame") else None
                     if frame is None:
@@ -838,7 +909,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
                             return
                         time.sleep(0.2)
                         continue
-                    # 有帧 → 重置超时日志标记 (摄像头可能重新打开了)
+                    # 有帧 → 重置超时日志标记
                     if _feed_timeout_logged:
                         _feed_timeout_logged = False
                     last_frame_at = time.time()
@@ -877,8 +948,10 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
                                 cv2.circle(frame, (x + w // 2, y + h // 2), 5, c_red, -1)
                                 cv2.putText(frame, "TRACK", (x, max(14, y - 10)),
                                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, c_red, 2)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        import traceback
+                        shared_log.add("sys", f"视频流 annotator 异常: {e}")
+                        shared_log.add("sys", traceback.format_exc()[:300])
                     try:
                         ok, jpg = cv2.imencode(".jpg", frame,
                                                [cv2.IMWRITE_JPEG_QUALITY, 70])
@@ -889,11 +962,9 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
                     yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
                            + jpg.tobytes() + b"\r\n")
                     time.sleep(1.0 / 15)   # 上限 15fps, 省 CPU
-            finally:
-                # 清理: 只有当前 stop_event 还挂在闭包时才置 None (已被新连接替换则不管)
-                nonlocal _feed_stop_event
-                if _feed_stop_event is stop_event:
-                    _feed_stop_event = None
+            except GeneratorExit:
+                # 客户端断开连接 (浏览器关闭 img / 页面切换) — 正常退出, 不用打日志
+                return
 
         return Response(gen(),
                         mimetype="multipart/x-mixed-replace; boundary=frame")
@@ -903,6 +974,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
     def camera_open():
         if camera is None:
             return jsonify({"ok": False, "open": False, "note": "camera 未连接"}), 503
+        _camera_closed_event.clear()   # 打开摄像头 → 清掉关闭信号 (活跃流可以继续)
         if not camera.is_open:
             ok = camera.open()
             shared_log.add("sys", "摄像头打开" if ok else "摄像头打开失败")
@@ -910,13 +982,13 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
 
     @app.route("/api/camera/close", methods=["POST"])
     def camera_close():
-        nonlocal _feed_stop_event
+        nonlocal _feed_timeout_logged
         if camera is None:
             return jsonify({"ok": True, "open": False})
-        # 主动踢掉视频流连接, 让它立即退出 (避免等 15s 超时 + 重复日志)
-        if _feed_stop_event is not None:
-            _feed_stop_event.set()
+        # 关闭摄像头 → 让所有活跃视频流立即退出
+        _camera_closed_event.set()
         camera.close()
+        _feed_timeout_logged = False   # 下次重开摄像头重置
         shared_log.add("sys", "摄像头已关闭")
         return jsonify({"ok": True, "open": False})
 
@@ -1368,6 +1440,11 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
     @app.route("/")
     @app.route("/dashboard")
     def index():
+        # 进入中控面板 → 自动切回面板模式 (停 VoiceIO / 停 BlockRuntime)
+        try:
+            mode_mgr.switch(Mode.PANEL)
+        except Exception as e:
+            print(f"[index] mode switch warn: {e}")
         # ready gate: 未 ready 时返回 loading 页
         st = app.config.get("init_status") or {}
         if st.get("ready") is not True and loading_html is not None:
@@ -1380,5 +1457,48 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
         # pid_tracker 注入供文件 API 里读取积木运行时状态
         app.config["modules"]["pid_tracker"] = pid_tracker
         register_block_api(app, block_service, pid_tracker=pid_tracker)
+
+    # ========== 三模式互斥 ==========
+    # 注入引用 + shared_log.add, 让 ModeManager 能切换生产者且写日志
+    mode_mgr.inject(
+        voice=app.config["modules"].get("voice"),
+        block_service=block_service,
+        shared_log_add=shared_log.add,
+    )
+
+    @app.route("/api/mode", methods=["GET"])
+    def mode_get():
+        """返回当前模式 + 生产者状态"""
+        m = mode_mgr.mode.value
+        voice_alive = bool(getattr(mode_mgr.voice, "_running", False))
+        block_alive = bool(block_service) and block_service.is_running()
+        return jsonify({
+            "ok": True,
+            "mode": m,
+            "voice_running": voice_alive,
+            "block_running": block_alive,
+            "panels": {
+                "panel": True,
+                "block": not voice_alive,
+                "voice": not block_alive,
+            },
+        })
+
+    @app.route("/api/mode", methods=["POST"])
+    def mode_post():
+        """切换模式 { "mode": "panel|block|voice" }"""
+        import flask as _flask
+        data = _flask.request.get_json(force=True, silent=True) or {}
+        target = data.get("mode")
+        try:
+            new_mode = Mode.from_string(target)
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+        if mode_mgr.voice is None and new_mode == Mode.VOICE:
+            return jsonify({"ok": False, "error": "voice_io 未初始化"}), 503
+        if block_service is None and new_mode == Mode.BLOCK:
+            return jsonify({"ok": False, "error": "block_service 未初始化"}), 503
+        old = mode_mgr.switch(new_mode)
+        return jsonify({"ok": True, "mode": new_mode.value, "previous": old.value})
 
     return app

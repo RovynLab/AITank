@@ -471,6 +471,7 @@ def main():
                 pid_tracker=m["pid_tracker"],
                 init_status_ref=_INIT_STATUS,
                 loading_html=loading_html,
+                voice=m["voice"],  # 让 ModeManager 能拿到, 但默认不 start
             )
             if app:
                 def _run_flask():
@@ -480,16 +481,19 @@ def main():
                 print(f"[Flask] 已启动 http://localhost:{port}")
 
         if run_voice:
-            print("\n按 Enter 开始语音交互, 'quit' 退出\n")
-            m["voice"].start()
-            try:
-                while m["voice"]._running: time.sleep(0.5)
-            except KeyboardInterrupt: pass
-        elif run_flask:
-            print("\n仅 Flask 模式, Ctrl+C 退出\n")
-            try:
-                while True: time.sleep(1)
-            except KeyboardInterrupt: pass
+            # 默认 PANEL 模式 → VoiceIO 不自动 start (等用户切 VOICE 模式时 ModeManager 启)
+            # 只有显式加 --voice 参数时才直接 start (保持向后兼容)
+            if args.voice and not args.flask:
+                print("\n按 Enter 开始语音交互, 'quit' 退出\n")
+                m["voice"].start()
+                try:
+                    while m["voice"]._running: time.sleep(0.5)
+                except KeyboardInterrupt: pass
+            elif run_flask:
+                print("\n默认 PANEL 模式, VoiceIO 就绪但未启动 —— 在面板点 '🎙 语音' 切换即可\n")
+                try:
+                    while True: time.sleep(1)
+                except KeyboardInterrupt: pass
 
     except KeyboardInterrupt:
         print("\nCtrl+C, 退出...")

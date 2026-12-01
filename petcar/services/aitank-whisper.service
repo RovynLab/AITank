@@ -16,7 +16,7 @@ WorkingDirectory=/home/pi/AITank
 
 # 环境变量 —— 国内 HF 镜像加速模型下载
 Environment=PYTHONUNBUFFERED=1
-Environment=WHISPER_MODEL=small
+Environment=WHISPER_MODEL=base
 Environment=WHISPER_DEVICE=cpu
 Environment=WHISPER_COMPUTE=int8
 Environment=WHISPER_LANG=zh
