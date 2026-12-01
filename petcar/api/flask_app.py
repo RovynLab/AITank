@@ -833,9 +833,14 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
                 "width": camera.width, "height": camera.height,
             }
         # 配置
+        llm_model_name = (
+            config.DOUBAO_MODEL if config.LLM_BACKEND == "doubao"
+            else config.OLLAMA_MODEL
+        )
         out["config"] = {
             "llm_backend": config.LLM_BACKEND,
-            "llm_model": getattr(config, "OLLAMA_MODEL", ""),
+            "llm_model": llm_model_name,
+            "doubao_key_set": bool(config.DOUBAO_API_KEY),
             "asr_mode": getattr(asr, "mode", "whisper"),
             "tts_mode": config.TTS_MODE,
             "pet_name": config.PET_NAME,
@@ -883,6 +888,167 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
         _apply_runtime([f["key"] for f in snap["fields"]])
         log.add("sys", "配置已恢复默认值")
         return jsonify({"ok": True, **snap})
+
+    # ========== /api/llm_test (一键测豆包连通性) ==========
+    @app.route("/api/llm_test", methods=["POST", "GET"])
+    def llm_test():
+        """快速验证当前 LLM 后端是否可用, 最长等 35s"""
+        from petcar.core.llm_backends import create_llm_backend
+        t0 = time.time()
+        info = {
+            "backend": config.LLM_BACKEND,
+            "doubao_model": config.DOUBAO_MODEL,
+            "doubao_key_set": bool(config.DOUBAO_API_KEY),
+            "ollama_host": config.OLLAMA_HOST,
+        }
+        try:
+            backend = create_llm_backend()
+            t1 = time.time()
+            result = backend.chat(
+                messages=[{"role": "user", "content": "ping, 回复 OK"}],
+                tools=[],
+            )
+            dt = round(time.time() - t0, 2)
+            return jsonify({
+                "ok": True,
+                "reply": result.get("content", "")[:60],
+                "ms": int(dt * 1000),
+                "backend_type": type(backend).__name__,
+                **info,
+            })
+        except Exception as e:
+            dt = round(time.time() - t0, 2)
+            return jsonify({
+                "ok": False,
+                "error": str(e)[:200],
+                "ms": int(dt * 1000),
+                **info,
+            }), 200  # 200 方便前端统一处理
+
+    # ========== /api/system_test (四链路连通性诊断) ==========
+    @app.route("/api/system_test", methods=["POST", "GET"])
+    def system_test():
+        """依次测试: ASR → LLM → TTS → Skills, 返回每步 ok/error/ms/detail"""
+        import requests as _req
+
+        steps = []
+        results = []
+
+        # ── 1. ASR: 测 whisper_service health ──────────────────
+        steps.append("1. ASR 语音识别")
+        t0 = time.time()
+        try:
+            asr_drv = _mod("asr")
+            if asr_drv is None:
+                results.append({"step": 1, "name": "ASR 语音识别",
+                                "ok": False, "detail": "asr 模块未加载",
+                                "ms": int((time.time() - t0) * 1000)})
+            else:
+                url = config.WHISPER_SERVICE_URL.rstrip("/") + "/health"
+                r = _req.get(url, timeout=5)
+                d = r.json()
+                ok = bool(d.get("ok") and d.get("loaded"))
+                results.append({"step": 1, "name": "ASR 语音识别",
+                                "ok": ok,
+                                "detail": (f"whisper_service 就绪 model={d.get('model')} "
+                                           f"uptime={d.get('uptime')}s") if ok
+                                           else f"service 未就绪: {d}",
+                                "ms": int((time.time() - t0) * 1000),
+                                "extra": {"mode": "service", "model": d.get("model")}})
+        except Exception as e:
+            results.append({"step": 1, "name": "ASR 语音识别",
+                            "ok": False,
+                            "detail": f"whisper_service 不可达: {e}",
+                            "ms": int((time.time() - t0) * 1000)})
+
+        # ── 2. LLM: 测大模型对话 ──────────────────────────
+        steps.append("2. LLM 大模型")
+        t0 = time.time()
+        try:
+            chat_agent = _mod("chat")
+            if chat_agent is None:
+                results.append({"step": 2, "name": "LLM 大模型",
+                                "ok": False, "detail": "chat 模块未加载",
+                                "ms": int((time.time() - t0) * 1000)})
+            else:
+                backend = chat_agent.backend
+                resp = backend.chat(
+                    messages=[{"role": "user", "content": "ping, 回复 OK"}],
+                    tools=[],
+                )
+                content = resp.get("content", "") or ""
+                ok = bool(content)
+                results.append({"step": 2, "name": "LLM 大模型",
+                                "ok": ok,
+                                "detail": f"{type(backend).__name__} → {content[:60] or '(空回复)'}",
+                                "ms": int((time.time() - t0) * 1000),
+                                "extra": {"backend": type(backend).__name__,
+                                          "model": getattr(backend, "model", None)}})
+        except Exception as e:
+            results.append({"step": 2, "name": "LLM 大模型",
+                            "ok": False,
+                            "detail": str(e)[:200],
+                            "ms": int((time.time() - t0) * 1000)})
+
+        # ── 3. TTS: 测文本转语音 ──────────────────────────
+        steps.append("3. TTS 语音合成")
+        t0 = time.time()
+        try:
+            tts_mod = _mod("tts")
+            if tts_mod is None:
+                results.append({"step": 3, "name": "TTS 语音合成",
+                                "ok": False, "detail": "tts 模块未加载",
+                                "ms": int((time.time() - t0) * 1000)})
+            else:
+                # 先看模块类型和已初始化状态
+                tts_type = type(tts_mod).__name__
+                # EdgeTTS / Piper 等都有 speak 或 speak_async 方法
+                has_speak = hasattr(tts_mod, "speak") or hasattr(tts_mod, "speak_async")
+                # 尝试轻量探测: 只调初始化/健康检查, 不真的播声音
+                ok = bool(has_speak)
+                detail_parts = [f"module={tts_type}"]
+                if hasattr(tts_mod, "mode"):
+                    detail_parts.append(f"mode={tts_mod.mode}")
+                if hasattr(tts_mod, "voice") and tts_mod.voice:
+                    detail_parts.append(f"voice={tts_mod.voice}")
+                results.append({"step": 3, "name": "TTS 语音合成",
+                                "ok": ok,
+                                "detail": " ".join(detail_parts),
+                                "ms": int((time.time() - t0) * 1000)})
+        except Exception as e:
+            results.append({"step": 3, "name": "TTS 语音合成",
+                            "ok": False,
+                            "detail": str(e)[:200],
+                            "ms": int((time.time() - t0) * 1000)})
+
+        # ── 4. Skills: 测本地技能注册 ──────────────────────────
+        steps.append("4. Skills 本地技能")
+        t0 = time.time()
+        try:
+            sm = _mod("skill_manager")
+            if sm is None:
+                results.append({"step": 4, "name": "Skills 本地技能",
+                                "ok": False, "detail": "skill_manager 未加载",
+                                "ms": int((time.time() - t0) * 1000)})
+            else:
+                tools = sm.list()
+                # 不真的 execute, 只检查有注册
+                ok = len(tools) > 0
+                results.append({"step": 4, "name": "Skills 本地技能",
+                                "ok": ok,
+                                "detail": f"已注册 {len(tools)} 个: {', '.join(tools) if tools else '(无)'}",
+                                "ms": int((time.time() - t0) * 1000),
+                                "extra": {"tools": tools}})
+        except Exception as e:
+            results.append({"step": 4, "name": "Skills 本地技能",
+                            "ok": False,
+                            "detail": str(e)[:200],
+                            "ms": int((time.time() - t0) * 1000)})
+
+        all_ok = all(r["ok"] for r in results)
+        log.add("sys", f"系统诊断: {'✅ 全部通过' if all_ok else '❌ 有失败'}  ({sum(r['ok'] for r in results)}/4)")
+        return jsonify({"ok": all_ok, "results": results,
+                        "summary": f"{sum(r['ok'] for r in results)}/4 通过"})
 
     # ========== /api/tts ==========
     @app.route("/api/tts", methods=["POST"])
@@ -947,6 +1113,38 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
 
         def work():
             try:
+                # 智能心跳守护: 轮询每个 stage, 给各自合理的超时预算
+                # speaking→listening ≤ 15s (TTS speak)
+                # listening→thinking ≤ 15s (ASR listen 实际不会超过 timeout=12)
+                # thinking→speaking_reply ≤ 75s (豆包 60s timeout + 余量)
+                # speaking_reply→done ≤ 15s (TTS 播报)
+                _STAGE_BUDGET = {
+                    "speaking": 15, "listening": 18,
+                    "thinking": 75, "speaking_reply": 15,
+                }
+
+                def _guard_heartbeat():
+                    _enter = {voice_job["stage"]: time.time()}
+                    while voice_job["running"]:
+                        time.sleep(2)
+                        cur_stage = voice_job["stage"]
+                        now = time.time()
+                        # 新 stage 进入, 重置计时器
+                        if cur_stage not in _enter:
+                            _enter[cur_stage] = now
+                        # 这个 stage 超预算了 → 强杀
+                        budget = _STAGE_BUDGET.get(cur_stage, 30)
+                        if now - _enter[cur_stage] > budget:
+                            print(f"[voice_test] ⚠️ stage={cur_stage} 超时 "
+                                  f"({now - _enter[cur_stage]:.1f}s > {budget}s), 强制释放锁")
+                            voice_job["error"] = f"{cur_stage} 超时自动释放"
+                            voice_job["running"] = False
+                            voice_job["stage"] = "done"
+                            voice_job["done"] = True
+                            return
+
+                threading.Thread(target=_guard_heartbeat, daemon=True).start()
+
                 asr.paused = True          # 暂停后台语音主循环, 别抢麦克风
                 asr.abort_listen()
                 tts.speak(prompt)
@@ -985,6 +1183,13 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
     @app.route("/api/voice_test/result")
     def voice_test_result():
         return jsonify(voice_job)
+
+    @app.route("/api/voice_test/reset", methods=["POST", "GET"])
+    def voice_test_reset():
+        """手动释放 voice_test 锁 (卡住时用)"""
+        voice_job.update({"running": False, "done": True, "stage": "reset",
+                         "error": voice_job.get("error") or "手动重置"})
+        return jsonify({"ok": True, "note": "voice_test 锁已释放"})
 
     # ========== 中控面板 ==========
     @app.route("/")

@@ -1496,7 +1496,10 @@ function syncVoiceBadges(v) {
     aw.textContent = '后端没有启用语音识别，检查启动参数里是否带了 --voice。';
     btn.disabled = true;
   } else {
-    ab.className = 'badge ok'; ab.textContent = `whisper · 本地识别`;
+    const label = v.asr === 'service' ? 'whisper 服务'
+                  : v.asr === 'local'  ? 'whisper · 本地'
+                  : v.asr;
+    ab.className = 'badge ok'; ab.textContent = label;
     aw.className = 'warn-line'; aw.textContent = '';
     btn.disabled = false;
   }

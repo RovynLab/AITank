@@ -1,0 +1,17 @@
+[Unit]
+Description=AITank boot-time network configuration
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+WorkingDirectory=/home/pi/AITank
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/python3 -u aitank_menu/boot_net_service.py
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

@@ -275,32 +275,63 @@ class OLEDRenderer:
 
     # ---------------------------------------------------------------- 状态栏
     def _draw_status_bar(self, draw):
+        """顶栏布局（128x8）：WiFi 图标 + IP + 时间右对齐。
+        
+        boot_net_service 保证同一时间只有一个网络接口有效：
+          - 有有线 → 自动断 WiFi → 显示有线 IP
+          - 无线优先出厂/上次连接 → 显示 WiFi IP
+        因此不会出现双 IP 并排，IP 总是唯一且肯定是当前生效那个。
+        """
         with self._lock:
             net = dict(self._net)
 
         wifi_ok = net.get("wifi") == "connected"
         eth_ok = net.get("eth") == "connected"
+        wifi_ip = (net.get("wifi_ip") or "").strip()
+        eth_ip = (net.get("eth_ip") or "").strip()
 
-        # WiFi 图标 @ (0,1)
+        # WiFi 图标 @ (0,1) — 连 WiFi 时亮，有线连时灰显（boot_net 会断 WiFi）
         self._bitmap(draw, 0, 1, _WIFI_ICON, on=wifi_ok)
 
-        # 时间右对齐
-        now = datetime.now().strftime("%H:%M")
-        tw = self._f_small.getlength(now)
-        time_x = OLED_W - 1 - tw
-        # 网口图标在时间左侧，仅网线真实连通时才显示（拔线后不再残留灰图标）
-        eth_x = time_x - 3 - 8
-        if eth_ok:
-            self._bitmap(draw, int(eth_x), 1, _ETH_ICON, on=True)
-
-        # SSID
+        # ===== 组装左侧文本 =====
         ssid = (net.get("wifi_ssid") or "").strip()
-        if not ssid:
-            ssid = "--" if wifi_ok else "no wifi"
-        avail = int(eth_x) - 3 - 10
-        self._text(draw, 10, 1, self._fit_px(ssid, avail, self._f_small),
-                   self._f_small, self._small_oy)
-        self._text(draw, time_x, 1, now, self._f_small, self._small_oy)
+        if wifi_ok and wifi_ip:
+            left_text = (ssid[:5] + " " + wifi_ip) if ssid else wifi_ip
+        elif eth_ok and eth_ip:
+            left_text = eth_ip
+        elif wifi_ok:
+            left_text = ssid[:5] if ssid else "wifi ok"
+        elif eth_ok:
+            left_text = "ethernet"
+        else:
+            left_text = "no net"
+
+        # ===== 计算右侧占用空间 → 决定是否显示时间 =====
+        left_pixel_end = 10 + self._f_small.getlength(left_text) + 2   # WiFi 图标右 + gap
+        right_block_w = self._f_small.getlength("HH:MM")                # 时间宽度
+        if eth_ok:
+            right_block_w += 2 + 8                                     # gap + 网口图标
+
+        show_time = (left_pixel_end + right_block_w) <= (OLED_W - 2)
+
+        if show_time:
+            # 完整布局：左文本 + 网口图标 + 时间
+            now = datetime.now().strftime("%H:%M")
+            tw = self._f_small.getlength(now)
+            time_x = OLED_W - 1 - tw
+            self._text(draw, 10, 1, left_text, self._f_small, self._small_oy)
+            self._text(draw, time_x, 1, now, self._f_small, self._small_oy)
+            if eth_ok:
+                eth_icon_x = time_x - 2 - 8
+                self._bitmap(draw, int(eth_icon_x), 1, _ETH_ICON, on=True)
+        else:
+            # IP 太长 → 放弃时间，左文本尽可能占满；网口图标贴最右
+            self._text(draw, 10, 1,
+                       self._fit_px(left_text, OLED_W - 2 - 10, self._f_small),
+                       self._f_small, self._small_oy)
+            if eth_ok:
+                eth_icon_x = OLED_W - 1 - 8
+                self._bitmap(draw, int(eth_icon_x), 1, _ETH_ICON, on=True)
 
         draw.line([(0, self.SEP_Y), (OLED_W - 1, self.SEP_Y)], fill=1)
 

@@ -104,6 +104,14 @@ class MenuController:
         self._net_thread: Optional[threading.Thread] = None
         self._net_stop = threading.Event()
 
+        # ---------- 自动启动 petcar ----------
+        # 规则：menu 启动后满 30 秒 + 启动以来从未有过键盘操作 + 已有 IP → 自动启动
+        # 任何一次键盘操作 → 永久放弃自动启动（_had_any_key = True）
+        self._start_time = time.time()            # menu 启动时刻
+        self._auto_start_deadline = 30.0          # 30 秒阈值
+        self._had_any_key = False                 # 是否有过键盘操作
+        self._auto_start_done = False             # 是否已触发过自动启动
+
     # ---------- 菜单构建 ----------
     def _build_main_menu(self) -> list[dict]:
         """第一级主菜单"""
@@ -167,6 +175,10 @@ class MenuController:
                         self._enter_wifi_list()
                     else:
                         self._goto_main_menu()
+
+                # ---------- 30 秒无操作 + 已有 IP → 自动启动 petcar_full ----------
+                self._check_auto_start()
+
                 time.sleep(0.1)
         except KeyboardInterrupt:
             print("[Menu] Ctrl+C")
@@ -203,15 +215,85 @@ class MenuController:
         self.renderer.close()
         print("[Menu] 已退出")
 
+    # ---------- 自动启动 petcar ----------
+    def _has_any_ip(self) -> bool:
+        """判断 WiFi 或有线任一接口是否已拿到 IP"""
+        with self.renderer._lock:
+            net = dict(self.renderer._net)
+        return bool((net.get("wifi_ip") or "").strip()
+                    or (net.get("eth_ip") or "").strip())
+
+    def _check_auto_start(self):
+        """menu 启动满 30 秒 + 从未有过键盘操作 + 已有 IP → 自动启动 petcar_full
+        
+        触发条件（全部满足）：
+          1. 还没触发过自动启动
+          2. 启动以来从未有过任何键盘操作（有过则永久放弃）
+          3. 距 menu 启动时间 ≥ 30 秒
+          4. WiFi 或有线任一接口已拿到 IP
+        """
+        if self._auto_start_done:
+            return
+        if self._had_any_key:
+            return
+        elapsed = time.time() - self._start_time
+        if elapsed < self._auto_start_deadline:
+            return
+        if not self._has_any_ip():
+            return
+
+        self._auto_start_done = True
+        print(f"[Menu] 启动 {elapsed:.0f}s 无键盘操作，已拿到 IP → 自动启动 PetCar Full")
+
+        # 找 petcar_full 应用配置
+        petcar_app = None
+        for app in self.apps:
+            if app.get("id") == "petcar_full":
+                petcar_app = app
+                break
+        if not petcar_app:
+            for app in load_apps():
+                if app.get("id") == "petcar_full":
+                    petcar_app = app
+                    break
+
+        if petcar_app:
+            self._launch_app(petcar_app)
+        else:
+            print("[Menu] 自动启动失败：找不到 petcar_full 应用配置")
+
     # ---------- 后台网络轮询 ----------
     def _start_net_poller(self):
         t = threading.Thread(target=self._net_loop, daemon=True, name="net")
         t.start()
 
     def _net_loop(self):
+        last_sig = None   # 上一次网络快照（用于检测变化）
         while not self._net_stop.is_set():
             self._refresh_net_once()
-            self._net_stop.wait(2.0)   # 2s 轮询：拔插网线后状态栏能快速跟随
+            cur_sig = self._net_signature()
+            if cur_sig is not None and cur_sig != last_sig:
+                last_sig = cur_sig
+                # 网络状态发生变化 → 主动重绘页面
+                try:
+                    self._render_page()
+                except Exception as e:
+                    print(f"[Menu] 网络变化触发重绘异常: {e}")
+            self._net_stop.wait(2.0)
+
+    def _net_signature(self) -> Optional[bytes]:
+        """生成当前网络状态的紧凑签名，用于检测变化"""
+        with self.renderer._lock:
+            net = self.renderer._net
+        import hashlib
+        raw = "|".join([
+            str(net.get("wifi") or ""),
+            str(net.get("wifi_ssid") or ""),
+            str(net.get("wifi_ip") or ""),
+            str(net.get("eth") or ""),
+            str(net.get("eth_ip") or ""),
+        ])
+        return hashlib.md5(raw.encode()).digest()
 
     def _refresh_net_once(self):
         s = get_status()
@@ -232,6 +314,9 @@ class MenuController:
     # 键盘事件分发
     # ==========================================================================
     def _on_key(self, ev: KeyEvent):
+        # 任何键盘操作 → 永久放弃自动启动 petcar（不再触发）
+        self._had_any_key = True
+
         handler = {
             "main_menu":       self._key_main_menu,
             "apps_menu":       self._key_apps_menu,
@@ -511,27 +596,22 @@ class MenuController:
     # 应用启动 — petcar full 模式：清资源 → 停 service → exec 替换进程
     # ==========================================================================
     def _launch_app(self, app_config: dict):
-        print(f"[Menu] 启动应用: {app_config.get('name')}")
-
-        # === 对于 petcar full 等"独占型"应用：menu 自己退出，exec 替换进程 ===
-        app_id = app_config.get("id", "")
-        if app_id == "petcar_full":
-            self._launch_via_exec(app_config)
-            return
-
-        # === 其他普通应用：暂不支持（APPS 里只留 petcar_full 了）===
-        print(f"[Menu] 暂不支持此应用: {app_id}")
-        self._show_exit_banner("Not supported", duration=1.5)
+        """统一启动入口：所有 app 都走 exec 替换路径
+        （清资源 → 停 service → 替换进程，退出后不自动回 menu，只有 reboot 才回）"""
+        print(f"[Menu] 启动应用: {app_config.get('name') or app_config.get('id')}")
+        self._launch_via_exec(app_config)
 
     def _launch_via_exec(self, app_config: dict):
         """
         释放 OLED / 键盘 / 线程 → 停 systemd service → os.execvp 替换为目标进程。
-        这样 petcar 退出后，PID 没变但进程已不是 menu，systemd 不会重启 menu。
+        这样目标 app 退出后 PID 没变但进程已不是 menu，systemd 不会重启 menu，
+        只有 reboot 才会回到 menu。
         """
-        # 1. 显示过渡 banner
+        # 1. 显示过渡 banner（2 秒，让用户看清切换过程）
         self.state = "shutting_down"
         self._render_page_banner("Launching...", app_config.get("name", ""))
-        time.sleep(0.8)
+        self._render_page()
+        time.sleep(2.0)
 
         # 2. 清理自己的所有资源
         print("[Menu] 清理资源...")
@@ -539,11 +619,11 @@ class MenuController:
         self.kbd.stop()
         self.renderer.close()
 
-        # 3. 停 systemd service（防止 exec 前 service 重启 menu）
+        # 3. 停 systemd service（必须在 exec 前做）
         self._stop_aitank_service()
         time.sleep(0.3)
 
-        # 4. exec 替换当前进程为 petcar
+        # 4. exec 替换当前进程为目标 app
         cmd = app_config["command"]
         cwd = app_config.get("cwd") or _ROOT
         env = os.environ.copy()

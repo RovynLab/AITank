@@ -411,17 +411,13 @@ def connect_wifi(ssid: str, password: str, prefer_5g: bool = True) -> tuple[bool
     if password:
         base += ["password", password]
 
-    def _build_cmds() -> list[list]:
-        """返回命令尝试序列：先 5G，再任意 band"""
-        cmds = []
-        if prefer_5g:
-            cmds.append(base + ["band", "a"])      # 5GHz 优先
-        cmds.append(list(base))                     # 兜底：让 NM 自选
-        return cmds
+    # 注意：部分旧版 nmcli 不支持 band 参数（报 'invalid extra argument band'），
+    # 统一不再指定 band，让 NetworkManager 自动选（5GHz 同 SSID 扫描时优先级更高）。
+    cmds = [list(base)]
 
     last_err = ""
     hard_fail = False  # 密码错误等不可恢复错误 → 不要再试后续 band
-    for cmd in _build_cmds():
+    for cmd in cmds:
         for attempt in range(3):
             rc, out, err = _run(cmd, timeout=30)
             blob = f"{out} {err}".strip()

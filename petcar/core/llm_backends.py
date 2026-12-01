@@ -10,6 +10,7 @@ from __future__ import annotations
 import sys
 import os
 import json
+import time
 import threading
 from abc import ABC, abstractmethod
 from typing import List, Optional
@@ -106,16 +107,22 @@ class OllamaBackend(LLMBackend):
 class DoubaoBackend(LLMBackend):
     """火山引擎 Doubao API"""
 
+    # 云端 API 偶尔网络抖动, 给 60s 余量 (板子在国内, ark.cn-beijing 直连)
+    DEFAULT_TIMEOUT = 60
+
     def __init__(self, api_key: Optional[str] = None,
                  model: Optional[str] = None):
         self.api_key = config.DOUBAO_API_KEY if api_key is None else api_key
         self.model = config.DOUBAO_MODEL if model is None else model
+        print(f"[Doubao] 初始化, model={self.model}, key={'已配置' if self.api_key else '未配置'}")
 
     def chat(self, messages: List[dict], tools: List[dict]) -> dict:
         import requests
         import json as _json
-        # 火山引擎 Ark API (兼容 OpenAI 格式)
         url = "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
+        # 云端 API 独立 timeout, 不受 config.LLM_TIMEOUT 影响 (那个是给 Ollama 本地推理长耗时用的)
+        timeout = self.DEFAULT_TIMEOUT
+
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -130,15 +137,33 @@ class DoubaoBackend(LLMBackend):
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
 
-        resp = requests.post(url, headers=headers, json=payload,
-                             timeout=config.LLM_TIMEOUT)
+        print(f"[Doubao] 请求 {self.model}, messages={len(messages)}, timeout={timeout}s")
+        t0 = time.time()
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        except requests.exceptions.Timeout:
+            raise RuntimeError(f"豆包请求超时 ({timeout}s), 检查板子网络是否连通 ark.cn-beijing.volces.com")
+        except requests.exceptions.ConnectionError as e:
+            raise RuntimeError(f"豆包连接失败: {e} (板子可能没联网或 DNS 解析不到火山引擎)")
+        except Exception as e:
+            raise RuntimeError(f"豆包请求异常: {e}")
+
+        dt = round(time.time() - t0, 2)
+        if resp.status_code != 200:
+            raise RuntimeError(f"Doubao HTTP {resp.status_code}: {resp.text[:200]}")
+
         data = resp.json()
-        # 兼容处理
         choices = data.get("choices", [])
         if not choices:
-            raise RuntimeError(f"Doubao 返回异常: {data}")
+            raise RuntimeError(f"Doubao 返回异常 (无 choices): {json.dumps(data, ensure_ascii=False)[:200]}")
+
         msg = choices[0].get("message", {})
-        content = msg.get("content", "")
+        content = msg.get("content", "") or ""
+        # 有些 thinking 模型会在 reasoning_content 里输出思维链, 用 content 就够了
+        reasoning = msg.get("reasoning_content")
+        if reasoning:
+            print(f"[Doubao] reasoning_content 已忽略 ({len(reasoning)} chars)")
+
         raw_calls = msg.get("tool_calls") or []
         tool_calls = []
         for tc in raw_calls:
@@ -149,6 +174,8 @@ class DoubaoBackend(LLMBackend):
             except Exception:
                 args = {}
             tool_calls.append({"name": func.get("name", ""), "arguments": args})
+
+        print(f"[Doubao] ← {len(content)} chars, {len(tool_calls)} tool_calls, {dt}s")
         return {"content": content, "tool_calls": tool_calls}
 
 

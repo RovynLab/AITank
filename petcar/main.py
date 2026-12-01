@@ -278,12 +278,14 @@ def _connect_all() -> dict:
 # ============================================================================
 def _stop_aitank_menu():
     """
-    清理 aitank-menu，独占 OLED，三步走：
-      1. SIGUSR1 → 优雅暂停 menu 的 OLED 渲染（若 menu 有 handler）
-      2. SIGTERM/SIGKILL → 干掉所有 menu 进程（立即释放 I2C）
-      3. sudo -S systemctl stop → 停掉 service 防止 systemd 自动重启
+    清理 aitank-menu，独占 OLED。
 
-    sudo 密码从环境变量 SUDO_PASSWORD 读取，默认 "raspberry"（Raspberry Pi 默认）。
+    两种场景：
+      A) menu execvpe 替换成了 petcar → PID 不变，menu 自己已经 stop 过 service
+         → systemctl stop 会 kill 自己！必须跳过
+      B) petcar 是手动启动的（不是从 menu 来的）→ 真有 menu 进程活着，需要 kill
+
+    检测方法：systemctl show MainPID 的 cmdline 是否含 petcar（如果是 = 场景 A）
     """
     import signal as _sig
     import subprocess as _sp
@@ -291,75 +293,101 @@ def _stop_aitank_menu():
     my_pid = os.getpid()
     sudo_pw = os.environ.get("SUDO_PASSWORD", "raspberry")
 
-    def _find_menu_pids():
-        """找真正的 menu python 进程，跳过自己和 bash wrapper"""
+    def _pid_cmdline(pid: int) -> str:
         try:
-            out = _sp.run(
-                ["pgrep", "-f", "aitank_menu.main"],
-                capture_output=True, text=True, timeout=2,
-            )
-            # 再核对 /proc/*/cmdline 确认是 python3，不是 bash wrapper
-            real_pids = []
-            for pid in (out.stdout or "").split():
-                pid = pid.strip()
-                if not pid or int(pid) == my_pid:
-                    continue
-                try:
-                    cmd = open(f"/proc/{pid}/cmdline").read().replace("\x00", " ")
-                    if "aitank_menu.main" in cmd and "python" in cmd:
-                        real_pids.append(int(pid))
-                except Exception:
-                    pass
-            return real_pids
+            return open(f"/proc/{pid}/cmdline").read().replace("\x00", " ")
+        except Exception:
+            return ""
+
+    def _run(cmd: list[str], use_sudo: bool = False) -> tuple[int, str, str]:
+        """统一 subprocess 封装（避免 text=True + input=bytes 冲突）"""
+        try:
+            if use_sudo:
+                full = ["sudo", "-S"] + cmd
+                r = _sp.run(full, capture_output=True, timeout=5,
+                            input=(sudo_pw + "\n").encode())
+            else:
+                r = _sp.run(cmd, capture_output=True, timeout=5)
+            return r.returncode, r.stdout.decode(errors="replace").strip(), r.stderr.decode(errors="replace").strip()
+        except Exception as e:
+            return -1, "", str(e)
+
+    def _find_real_menu_pids() -> list[int]:
+        try:
+            rc, out, _ = _run(["pgrep", "-f", "aitank_menu.main"])
         except Exception:
             return []
+        real = []
+        for pid_s in (out or "").split():
+            pid_s = pid_s.strip()
+            if not pid_s: continue
+            pid = int(pid_s)
+            if pid == my_pid: continue
+            cmd = _pid_cmdline(pid)
+            if "aitank_menu.main" in cmd and "python" in cmd:
+                real.append(pid)
+        return real
 
-    # ---- 步骤 1: SIGUSR1 优雅让路 ----
-    for pid in _find_menu_pids():
-        try:
-            os.kill(pid, _sig.SIGUSR1)
-            print(f"[Init] SIGUSR1 → menu({pid}) 暂停 OLED")
-        except ProcessLookupError:
-            pass
+    # ---- 先查 service 状态，三种情况：dead | active + MainPID=自己 | active + MainPID=真 menu ----
+    service_dead = False
+    self_is_menu_pid = False
+    rc, out, err = _run(["systemctl", "show", "aitank-menu.service",
+                          "-p", "ActiveState", "-p", "MainPID", "--no-pager"])
+    if rc == 0:
+        kv = {}
+        for line in out.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                kv[k.strip()] = v.strip()
+        if kv.get("ActiveState") == "inactive":
+            service_dead = True
+            print("[Init] aitank-menu service 已是 inactive（menu 自己 stop 过了），跳过")
+        main_pid_s = kv.get("MainPID", "0")
+        if main_pid_s.isdigit():
+            main_pid = int(main_pid_s)
+            if main_pid == my_pid or "petcar" in _pid_cmdline(main_pid).lower():
+                self_is_menu_pid = True
+                print(f"[Init] MainPID={main_pid} 已是 petcar 自己，跳过 systemctl stop")
 
-    # ---- 步骤 2: SIGTERM → SIGKILL 干掉 menu ----
-    pids = _find_menu_pids()
-    for pid in pids:
-        try:
-            os.kill(pid, _sig.SIGTERM)
-        except ProcessLookupError:
-            pass
-    if pids:
-        time.sleep(0.5)
-        for pid in _find_menu_pids():  # 再查一次，防止新 menu 被 systemd 拉起来
-            try:
-                os.kill(pid, _sig.SIGKILL)
-                print(f"[Init] SIGKILL → menu({pid})")
-            except ProcessLookupError:
-                pass
-
-    # ---- 步骤 3: 停 systemd service 防重启 ----
-    try:
-        result = _sp.run(
-            ["sudo", "-S", "systemctl", "stop", "aitank-menu.service"],
-            input=(sudo_pw + "\n").encode(),
-            capture_output=True, timeout=5,
-        )
-        if result.returncode == 0:
+    # ---- 如果 service 还活着且 PID 是自己（menu exec 过来的）→ 跳 stop，只 kill 残余 ----
+    if self_is_menu_pid:
+        print("[Init] menu exec 过来的场景，跳过 systemctl stop（防自杀）")
+        # 仍然 kill 可能还活着的真 menu 进程（比如 systemd race 拉起的）
+        for pid in _find_real_menu_pids():
+            try: os.kill(pid, _sig.SIGKILL)
+            except ProcessLookupError: pass
+    elif not service_dead:
+        # 真 menu 进程活着（场景 B）→ SIGTERM → SIGKILL + systemctl stop
+        pids = _find_real_menu_pids()
+        for pid in pids:
+            try: os.kill(pid, _sig.SIGUSR1)
+            except ProcessLookupError: pass
+        for pid in pids:
+            try: os.kill(pid, _sig.SIGTERM)
+            except ProcessLookupError: pass
+        if pids:
+            time.sleep(0.5)
+            for pid in _find_real_menu_pids():
+                try:
+                    os.kill(pid, _sig.SIGKILL)
+                    print(f"[Init] SIGKILL → menu({pid})")
+                except ProcessLookupError: pass
+        rc2, _, _ = _run(["systemctl", "stop", "aitank-menu.service"], use_sudo=True)
+        if rc2 == 0:
             print("[Init] systemctl stop aitank-menu.service ✓")
         else:
-            # 密码错误或没有 sudo 权限 — 用 kill-loop 兜底
             print("[Init] systemctl stop 失败，启动 kill-loop 兜底...")
             def _kill_loop():
                 import time as _t
                 for _ in range(5):
-                    for p in _find_menu_pids():
+                    for p in _find_real_menu_pids():
                         try: os.kill(p, _sig.SIGKILL)
                         except: pass
                     _t.sleep(0.5)
             threading.Thread(target=_kill_loop, daemon=True).start()
-    except Exception as e:
-        print(f"[Init] systemctl stop 异常: {e}")
+    else:
+        # service 已经 dead，什么都不用做
+        print("[Init] service 已是 dead，无需清理 menu")
 
     # 等 I2C 句柄释放
     time.sleep(0.4)
