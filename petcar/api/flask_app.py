@@ -77,6 +77,16 @@ class EventLog:
         with self._lock:
             return list(self._q)[-n:]
 
+    def clear(self):
+        """清空日志 (面板点「清空」时调用)"""
+        with self._lock:
+            self._q.clear()
+            self._seq = 0
+
+
+# 模块级共享日志单例 —— VoiceIO / ChatAgent / ASR / TTS / LLM 全链路都往这里写
+shared_log = EventLog()
+
 
 # ============================================================================
 # 系统状态小工具 (树莓派友好, 全部容错)
@@ -127,6 +137,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
     runtime_config.load()
 
     app = Flask(__name__, static_folder=os.path.join(_HERE, "static"))
+    app.secret_key = "petcar-panel-lock-v1"  # 固定签名 key, 重启后 token 全部失效→自然释放
     app.config["init_status"] = init_status_ref or {}
     app.config["modules"] = {
         "chat": chat, "emotion": emotion, "mecanum": mecanum, "ptz": ptz,
@@ -134,8 +145,131 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
         "tts": tts, "asr": asr, "skill_manager": skill_manager,
         "block_service": block_service, "action_player": action_player,
     }
-    log = EventLog()
-    log.add("sys", "Flask 已启动")
+    # 使用模块级共享日志单例
+    shared_log.add("sys", "Flask 已启动")
+
+    # ================================================================
+    # 单控制者锁: 整个控制面板 + 积木只允许一个浏览器独占写操作
+    # 只读接口 (status/logs/video_feed/faces/config GET) 放行
+    # ================================================================
+    import secrets as _secrets
+    from flask import session as _flask_session
+
+    _OWNER_LOCK = threading.Lock()
+    _OWNER = {"token": None, "last_ts": 0.0, "evt": threading.Event()}
+    _OWNER_HEARTBEAT_S = 30      # 心跳间隔
+    _OWNER_TIMEOUT_S = 75        # 超过这个时间没心跳 → 自动释放 (前端发 claim 时也能抢占)
+
+    # 写操作白名单 (POST 全部 + 以下 GET):
+    # photo 会触发硬件拍照, track 是 PID 推送, color_cfg 是配置写入, detect 是写 annotator
+    _OWNER_WRITE_METHODS = {"POST", "PUT", "DELETE", "PATCH"}
+    _OWNER_WRITE_GET_PATHS = {
+        "/api/photo",
+        "/api/track", "/api/color_cfg", "/api/detect",
+        "/api/emotion", "/api/chat",
+    }
+    # 这些端点永远放行 (claim/heartbeat 本身需要匿名访问; blocks/view 是只读查询)
+    _OWNER_BYPASS_PATHS = {
+        "/api/claim", "/api/heartbeat",
+        "/api/health", "/api/init",
+        "/api/status", "/api/logs",
+        "/api/emotions", "/api/mood",
+        "/api/faces", "/api/photo/latest",
+        "/api/config", "/api/skills",
+        "/api/video_feed",
+        "/api/blocks/view",        # GET 只读查询, POST 时是写操作 (已被 _OWNER_WRITE_METHODS 覆盖)
+        "/", "/dashboard", "/blocks", "/blocks/",
+    }
+
+    def _is_write_path(path, method):
+        """判断当前请求是否是会动硬件/改状态的写操作"""
+        # bypass 只对 GET 方法生效; 但 claim/heartbeat/takeover 必须匿名可访问
+        if path in ("/api/claim", "/api/heartbeat"):
+            return False  # POST 也放行, 否则鸡生蛋死循环
+        if path in _OWNER_BYPASS_PATHS and method == "GET":
+            return False
+        if method in _OWNER_WRITE_METHODS:
+            return True
+        if path in _OWNER_WRITE_GET_PATHS and method == "GET":
+            return True
+        return False
+
+    def _ensure_owner():
+        """如果当前请求不是 owner, 返回 stolen 错误 dict; 否则 None"""
+        # 先处理心跳超时释放
+        if _OWNER["token"] and (time.time() - _OWNER["last_ts"]) > _OWNER_TIMEOUT_S:
+            with _OWNER_LOCK:
+                if _OWNER["token"] and (time.time() - _OWNER["last_ts"]) > _OWNER_TIMEOUT_S:
+                    _OWNER["token"] = None
+                    _OWNER["evt"].set()
+                    _OWNER["evt"] = threading.Event()
+
+        my_token = _flask_session.get("panel_token")
+        if not my_token:
+            return {"error": "no_session", "msg": "未建立会话, 请先访问 / 页面"}
+        if not _OWNER["token"]:
+            return {"error": "not_claimed", "msg": "尚未被任何浏览器接管"}
+        if my_token != _OWNER["token"]:
+            return {
+                "error": "controller_stolen",
+                "msg": "此面板已被其他浏览器接管, 当前浏览器为只读模式",
+            }
+        return None
+
+    @app.before_request
+    def _owner_gate():
+        import flask
+        path = flask.request.path.rstrip("/") or "/"
+        method = flask.request.method
+        if not _is_write_path(path, method):
+            return None  # 放行
+        err = _ensure_owner()
+        if err is not None:
+            # controller_stolen → 403; 其他 → 401
+            status = 403 if err.get("error") == "controller_stolen" else 401
+            return jsonify(err), status
+        return None
+
+    @app.route("/api/claim")
+    def claim_api():
+        """当前浏览器抢占为控制者。重复调用只更新心跳, 不踢自己。"""
+        my_token = _flask_session.get("panel_token")
+        if not my_token:
+            my_token = _secrets.token_hex(16)
+            _flask_session["panel_token"] = my_token
+        stolen = False
+        prev_owner = None
+        with _OWNER_LOCK:
+            if _OWNER["token"] and _OWNER["token"] != my_token:
+                prev_owner = _OWNER["token"]
+                stolen = True
+            _OWNER["token"] = my_token
+            _OWNER["last_ts"] = time.time()
+            _OWNER["evt"].set()        # 唤醒等待被踢的旧 owner
+            _OWNER["evt"] = threading.Event()
+        if stolen:
+            shared_log.add("sys", "控制面板已被新浏览器接管")
+        return jsonify({
+            "ok": True,
+            "token": my_token,
+            "is_owner": True,
+            "stolen": stolen,  # True 表示刚才踢掉了别人
+        })
+
+    @app.route("/api/heartbeat")
+    def heartbeat_api():
+        """控制者心跳, 续租 owner 身份。"""
+        my_token = _flask_session.get("panel_token")
+        if not my_token:
+            return jsonify({"ok": False, "error": "no_session"}), 401
+        with _OWNER_LOCK:
+            if _OWNER["token"] != my_token:
+                return jsonify({"ok": False, "error": "controller_stolen"}), 403
+            _OWNER["last_ts"] = time.time()
+        return jsonify({"ok": True})
+
+    # ====== 控制者专属踢下视频流 ======
+    # (已在 video_feed / camera_close 里处理 stop_event, 这里 owner stolen 时也顺带停)
 
     # 从 app.config 热取模块（支持 lazy 启动后注入）
     def _mod(name):
@@ -195,7 +329,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
         from ..drivers.gesture import GestureDetector
         from ..core import color_cfg as cc
         _motion_state = {}
-        _gesture = GestureDetector(log=lambda msg: log.add("sys", msg))
+        _gesture = GestureDetector(log=lambda msg: shared_log.add("sys", msg))
         # Keep the frame itself alive: NumPy/Python can recycle id(frame).
         # A new frame always receives fresh coordinates; annotators sharing
         # the same frame reuse a single inference. Serialize the TFLite engine.
@@ -207,10 +341,10 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
                 c = _dnn_cache
                 if c["m"] == "uninit":
                     try:
-                        c["m"] = get_detector(log=lambda msg: log.add("sys", msg))
+                        c["m"] = get_detector(log=lambda msg: shared_log.add("sys", msg))
                     except Exception as e:
                         c["m"] = None
-                        log.add("sys", f"检测器不可用: {e}")
+                        shared_log.add("sys", f"检测器不可用: {e}")
                 if c["m"] is None:
                     return []
                 if frame is c["frame"]:
@@ -264,7 +398,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
                         "detect": _gesture.detect},
         })
     except Exception as e:
-        log.add("sys", f"检测器注册失败: {e}")
+        shared_log.add("sys", f"检测器注册失败: {e}")
 
     # P2 PID 追踪器 (人脸 / 颜色积木) — 用 main.py 注入的唯一实例
     if pid_tracker is None and camera and ptz:
@@ -272,7 +406,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
             from ..core.pid_tracker import PIDTracker
             pid_tracker = PIDTracker(camera, ptz)
         except Exception as e:
-            log.add("sys", f"PID 追踪器初始化失败: {e}")
+            shared_log.add("sys", f"PID 追踪器初始化失败: {e}")
 
     # ========== /api/track (PID 追踪) ==========
     @app.route("/api/track", methods=["GET", "POST"])
@@ -312,7 +446,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
                                           "v_min", "v_max") if k in d}
             if updates:
                 cc.set_custom(updates)
-                log.add("sys", "颜色识别参数已更新")
+                shared_log.add("sys", "颜色识别参数已更新")
         if cc:
             return jsonify({
                 "custom": cc.get_custom(),
@@ -395,7 +529,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
                 a = annotators[name]
                 enabled = data.get("enabled")
                 a["enabled"] = (not a["enabled"]) if enabled is None else bool(enabled)
-                log.add("sys", f"标注[{a['label']}] {'开' if a['enabled'] else '关'}")
+                shared_log.add("sys", f"标注[{a['label']}] {'开' if a['enabled'] else '关'}")
         def css(c):
             b, g, r = c
             return f"#{r:02x}{g:02x}{b:02x}"
@@ -435,7 +569,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
             duration = float(request.args.get("duration", 0))
         if emotion:
             emotion.set_emotion(name, duration=duration)
-        log.add("emotion", f"设置表情 {name}")
+        shared_log.add("emotion", f"设置表情 {name}")
         return jsonify({"emotion": name, "duration": duration})
 
     # ========== /api/emotions ==========
@@ -474,7 +608,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
                     args=(resp.reply, resp.emotion),
                     daemon=True,
                 ).start()
-            log.add("chat", f"Q: {text[:30]} → {resp.reply[:30]}")
+            shared_log.add("chat", f"Q: {text[:30]} → {resp.reply[:30]}")
             return jsonify({
                 "reply": resp.reply,
                 "emotion": resp.emotion,
@@ -517,7 +651,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
 
         if mecanum:
             mecanum.move_for_duration(direction, duration)
-        log.add("move", f"{direction} {duration}s")
+        shared_log.add("move", f"{direction} {duration}s")
         return jsonify({"direction": direction, "duration": duration})
 
     # ========== /api/base/speed ==========
@@ -530,7 +664,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
         if mecanum:
             mecanum.set_speed(speed)
             speed = mecanum.normal_speed
-        log.add("move", f"速度设为 {speed}")
+        shared_log.add("move", f"速度设为 {speed}")
         return jsonify({"speed": speed})
 
     # ========== /api/estop ==========
@@ -549,7 +683,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
                 camera.stop_face_tracking()
             except Exception:
                 pass
-        log.add("sys", "急停!")
+        shared_log.add("sys", "急停!")
         return jsonify({"ok": True, "stopped": True})
 
     # ========== /api/ptz ==========
@@ -572,7 +706,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
             elif direction == "left": ptz.look_left(delta)
             elif direction == "right": ptz.look_right(delta)
             else: ptz.look_center()
-            log.add("ptz", f"{direction} Δ{delta} → H{ptz.h_cur:.0f} V{ptz.v_cur:.0f}")
+            shared_log.add("ptz", f"{direction} Δ{delta} → H{ptz.h_cur:.0f} V{ptz.v_cur:.0f}")
             return jsonify({"direction": direction, "delta": delta,
                             "h": ptz.h_cur, "v": ptz.v_cur})
         return jsonify({"direction": direction, "delta": delta})
@@ -605,7 +739,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
         from ..skills.express import ACTIONS, action_duration
         if name == "stop":
             action_player.stop()
-            log.add("action", "停止动作")
+            shared_log.add("action", "停止动作")
             return jsonify({"ok": True, "action": "stop"})
 
         meta = ACTIONS.get(name)
@@ -617,7 +751,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
             }), 400
 
         action_player.play(name)
-        log.add("action", f"{meta['label']} ({name})")
+        shared_log.add("action", f"{meta['label']} ({name})")
         return jsonify({
             "ok": True,
             "action": name,
@@ -631,7 +765,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
     def photo_api():
         if camera:
             path = camera.take_photo()
-            log.add("photo", f"拍照 → {os.path.basename(path) if path else '失败'}")
+            shared_log.add("photo", f"拍照 → {os.path.basename(path) if path else '失败'}")
             return jsonify({"path": path})
         return jsonify({"path": None, "note": "camera 未连接"})
 
@@ -658,77 +792,108 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
         return jsonify({"count": 0})
 
     # ========== /api/video_feed (MJPEG) ==========
+    # 单活跃连接策略: 控制面板只一个人用, 新请求进来踢掉旧连接, 省 CPU 也避免重复日志
+    _feed_stop_event = None       # 当前活跃连接的停止信号 (None = 无活跃连接)
+    _feed_timeout_logged = False  # 摄像头关闭期间是否已打过超时日志 (避免 N 条重复)
+
     @app.route("/api/video_feed")
     def video_feed():
+        nonlocal _feed_stop_event
+        nonlocal _feed_timeout_logged
         if camera is None:
             return jsonify({"error": "camera 未连接"}), 503
 
+        # 踢掉旧连接: 让上一个 gen() 立刻退出, 不等 15s 超时
+        if _feed_stop_event is not None:
+            _feed_stop_event.set()
+
+        stop_event = threading.Event()
+        _feed_stop_event = stop_event
+
         def gen():
             import cv2
+            global _feed_timeout_logged
             # 摄像头是懒打开的: 视频流请求时确保已打开
             if not getattr(camera, "is_open", camera.cap is not None):
                 try:
                     camera.open()
                 except Exception as e:
-                    log.add("sys", f"摄像头打开失败: {e}")
+                    shared_log.add("sys", f"摄像头打开失败: {e}")
+            # 摄像头重开后重置超时日志标记
+            _feed_timeout_logged = False
             last_frame_at = time.time()
-            while True:
-                frame = camera.latest_frame() if hasattr(camera, "latest_frame") else None
-                if frame is None:
-                    # 长时间无帧 (摄像头被关/采集线程异常): 断开让前端重连
-                    if time.time() - last_frame_at > 15:
-                        log.add("sys", "视频流无帧超时, 断开等待前端重连")
+            try:
+                while True:
+                    # 被新连接接管 → 主动退出
+                    if stop_event.is_set():
+                        shared_log.add("sys", "视频流被新连接接管")
                         return
-                    time.sleep(0.2)
-                    continue
-                last_frame_at = time.time()
-                # 画框: 已开启的检测标注 + 积木运行自动启用 + PID 追踪目标
-                try:
-                    # 积木跑起来自动启用对应 annotator（程序用到 face/tennis/color）
-                    program_auto = set()
-                    if block_service is not None and block_service.is_running():
-                        program_auto.update(block_service.program_annotator_keys())
-                    track_box = (pid_tracker.last_box if pid_tracker
-                                 and pid_tracker.running else None)
-                    active = []
-                    for a in annotators.values():
-                        if a["enabled"]:
-                            active.append(a)
-                        elif a.get("tag") in program_auto:
-                            active.append(a)
-                    if active or track_box:
-                        frame = frame.copy()
-                        # Run all detectors before drawing, so later models
-                        # cannot see boxes painted by earlier annotators.
-                        detected = [(a, list(a["detect"](frame))) for a in active]
-                        for a, boxes in detected:
-                            for det in boxes:
-                                x, y, w, h, score = det[:5]
-                                text = (det[5] if len(det) > 5 and det[5]
-                                        else a["tag"])
-                                cv2.rectangle(frame, (x, y), (x + w, y + h), a["color"], 2)
-                                cv2.putText(frame, f"{text} {score:.2f}",
-                                            (x, max(12, y - 6)),
-                                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, a["color"], 1)
-                        if track_box:
-                            x, y, w, h = track_box
-                            c_red = (60, 60, 255)
-                            cv2.rectangle(frame, (x - 3, y - 3), (x + w + 3, y + h + 3), c_red, 3)
-                            cv2.circle(frame, (x + w // 2, y + h // 2), 5, c_red, -1)
-                            cv2.putText(frame, "TRACK", (x, max(14, y - 10)),
-                                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, c_red, 2)
-                except Exception:
-                    pass
-                try:
-                    ok, jpg = cv2.imencode(".jpg", frame,
-                                           [cv2.IMWRITE_JPEG_QUALITY, 70])
-                except Exception:
-                    continue
-                if not ok:
-                    continue
-                yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
-                       + jpg.tobytes() + b"\r\n")
-                time.sleep(1.0 / 15)   # 上限 15fps, 省 CPU
+                    frame = camera.latest_frame() if hasattr(camera, "latest_frame") else None
+                    if frame is None:
+                        # 长时间无帧 (摄像头被关/采集线程异常): 断开让前端重连
+                        if time.time() - last_frame_at > 15:
+                            if not _feed_timeout_logged:
+                                shared_log.add("sys", "视频流无帧超时, 断开等待前端重连")
+                                _feed_timeout_logged = True
+                            return
+                        time.sleep(0.2)
+                        continue
+                    # 有帧 → 重置超时日志标记 (摄像头可能重新打开了)
+                    if _feed_timeout_logged:
+                        _feed_timeout_logged = False
+                    last_frame_at = time.time()
+                    # 画框: 已开启的检测标注 + 积木运行自动启用 + PID 追踪目标
+                    try:
+                        # 积木跑起来自动启用对应 annotator（程序用到 face/tennis/color）
+                        program_auto = set()
+                        if block_service is not None and block_service.is_running():
+                            program_auto.update(block_service.program_annotator_keys())
+                        track_box = (pid_tracker.last_box if pid_tracker
+                                     and pid_tracker.running else None)
+                        active = []
+                        for a in annotators.values():
+                            if a["enabled"]:
+                                active.append(a)
+                            elif a.get("tag") in program_auto:
+                                active.append(a)
+                        if active or track_box:
+                            frame = frame.copy()
+                            # Run all detectors before drawing, so later models
+                            # cannot see boxes painted by earlier annotators.
+                            detected = [(a, list(a["detect"](frame))) for a in active]
+                            for a, boxes in detected:
+                                for det in boxes:
+                                    x, y, w, h, score = det[:5]
+                                    text = (det[5] if len(det) > 5 and det[5]
+                                            else a["tag"])
+                                    cv2.rectangle(frame, (x, y), (x + w, y + h), a["color"], 2)
+                                    cv2.putText(frame, f"{text} {score:.2f}",
+                                                (x, max(12, y - 6)),
+                                                cv2.FONT_HERSHEY_SIMPLEX, 0.45, a["color"], 1)
+                            if track_box:
+                                x, y, w, h = track_box
+                                c_red = (60, 60, 255)
+                                cv2.rectangle(frame, (x - 3, y - 3), (x + w + 3, y + h + 3), c_red, 3)
+                                cv2.circle(frame, (x + w // 2, y + h // 2), 5, c_red, -1)
+                                cv2.putText(frame, "TRACK", (x, max(14, y - 10)),
+                                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, c_red, 2)
+                    except Exception:
+                        pass
+                    try:
+                        ok, jpg = cv2.imencode(".jpg", frame,
+                                               [cv2.IMWRITE_JPEG_QUALITY, 70])
+                    except Exception:
+                        continue
+                    if not ok:
+                        continue
+                    yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
+                           + jpg.tobytes() + b"\r\n")
+                    time.sleep(1.0 / 15)   # 上限 15fps, 省 CPU
+            finally:
+                # 清理: 只有当前 stop_event 还挂在闭包时才置 None (已被新连接替换则不管)
+                nonlocal _feed_stop_event
+                if _feed_stop_event is stop_event:
+                    _feed_stop_event = None
 
         return Response(gen(),
                         mimetype="multipart/x-mixed-replace; boundary=frame")
@@ -740,15 +905,19 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
             return jsonify({"ok": False, "open": False, "note": "camera 未连接"}), 503
         if not camera.is_open:
             ok = camera.open()
-            log.add("sys", "摄像头打开" if ok else "摄像头打开失败")
+            shared_log.add("sys", "摄像头打开" if ok else "摄像头打开失败")
         return jsonify({"ok": camera.is_open, "open": camera.is_open})
 
     @app.route("/api/camera/close", methods=["POST"])
     def camera_close():
+        nonlocal _feed_stop_event
         if camera is None:
             return jsonify({"ok": True, "open": False})
+        # 主动踢掉视频流连接, 让它立即退出 (避免等 15s 超时 + 重复日志)
+        if _feed_stop_event is not None:
+            _feed_stop_event.set()
         camera.close()
-        log.add("sys", "摄像头已关闭")
+        shared_log.add("sys", "摄像头已关闭")
         return jsonify({"ok": True, "open": False})
 
     # ========== /api/skills ==========
@@ -784,7 +953,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
         except Exception as e:
             result, ok = f"执行异常: {e}", False
         dt = round((time.time() - t0) * 1000)
-        log.add("skill", f"{name}{params} → {str(result)[:40]} ({dt}ms)")
+        shared_log.add("skill", f"{name}{params} → {str(result)[:40]} ({dt}ms)")
         return jsonify({"ok": ok, "result": str(result), "ms": dt})
 
     # ========== /api/status ==========
@@ -854,7 +1023,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
     @app.route("/api/logs")
     def logs_api():
         n = int(request.args.get("n", 50))
-        return jsonify({"logs": log.recent(n)})
+        return jsonify({"logs": shared_log.recent(n)})
 
     # ========== /api/config ==========
     @app.route("/api/config", methods=["GET"])
@@ -872,9 +1041,9 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
 
         _apply_runtime(result["changed"])
         if result["changed"]:
-            log.add("sys", f"配置已更新: {', '.join(result['changed'])}")
+            shared_log.add("sys", f"配置已更新: {', '.join(result['changed'])}")
         if result["restart"]:
-            log.add("sys", f"需重启生效: {', '.join(result['restart'])}")
+            shared_log.add("sys", f"需重启生效: {', '.join(result['restart'])}")
         return jsonify({"ok": not result["errors"], **result,
                         "groups": runtime_config.GROUPS,
                         "fields": runtime_config.snapshot()["fields"]})
@@ -886,7 +1055,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
         except Exception as e:
             return jsonify({"ok": False, "note": str(e)}), 500
         _apply_runtime([f["key"] for f in snap["fields"]])
-        log.add("sys", "配置已恢复默认值")
+        shared_log.add("sys", "配置已恢复默认值")
         return jsonify({"ok": True, **snap})
 
     # ========== /api/llm_test (一键测豆包连通性) ==========
@@ -928,127 +1097,129 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
     # ========== /api/system_test (四链路连通性诊断) ==========
     @app.route("/api/system_test", methods=["POST", "GET"])
     def system_test():
-        """依次测试: ASR → LLM → TTS → Skills, 返回每步 ok/error/ms/detail"""
+        """依次测试: ASR → LLM → TTS → Skills, 每步结果写入 EventLog + 返回 JSON"""
         import requests as _req
 
-        steps = []
+        _step_log_kind = {1: "asr", 2: "chat", 3: "tts", 4: "skill"}
         results = []
 
+        def _log_step(r):
+            icon = "✅" if r["ok"] else "❌"
+            tag = _step_log_kind.get(r["step"], "sys")
+            shared_log.add(tag, f"[诊断 {r['step']}/4] {icon} {r['name']} ({r['ms']}ms) {r['detail']}")
+
         # ── 1. ASR: 测 whisper_service health ──────────────────
-        steps.append("1. ASR 语音识别")
         t0 = time.time()
         try:
             asr_drv = _mod("asr")
             if asr_drv is None:
-                results.append({"step": 1, "name": "ASR 语音识别",
-                                "ok": False, "detail": "asr 模块未加载",
-                                "ms": int((time.time() - t0) * 1000)})
+                r = {"step": 1, "name": "ASR 语音识别", "ok": False,
+                     "detail": "asr 模块未加载",
+                     "ms": int((time.time() - t0) * 1000)}
             else:
                 url = config.WHISPER_SERVICE_URL.rstrip("/") + "/health"
-                r = _req.get(url, timeout=5)
-                d = r.json()
+                r_ = _req.get(url, timeout=5)
+                d = r_.json()
                 ok = bool(d.get("ok") and d.get("loaded"))
-                results.append({"step": 1, "name": "ASR 语音识别",
-                                "ok": ok,
-                                "detail": (f"whisper_service 就绪 model={d.get('model')} "
-                                           f"uptime={d.get('uptime')}s") if ok
-                                           else f"service 未就绪: {d}",
-                                "ms": int((time.time() - t0) * 1000),
-                                "extra": {"mode": "service", "model": d.get("model")}})
+                r = {"step": 1, "name": "ASR 语音识别", "ok": ok,
+                     "detail": (f"whisper_service 就绪 model={d.get('model')} "
+                                f"uptime={d.get('uptime')}s") if ok
+                     else f"service 未就绪: {d}",
+                     "ms": int((time.time() - t0) * 1000)}
         except Exception as e:
-            results.append({"step": 1, "name": "ASR 语音识别",
-                            "ok": False,
-                            "detail": f"whisper_service 不可达: {e}",
-                            "ms": int((time.time() - t0) * 1000)})
+            r = {"step": 1, "name": "ASR 语音识别", "ok": False,
+                 "detail": f"whisper_service 不可达: {e}",
+                 "ms": int((time.time() - t0) * 1000)}
+        results.append(r); _log_step(r)
 
         # ── 2. LLM: 测大模型对话 ──────────────────────────
-        steps.append("2. LLM 大模型")
         t0 = time.time()
+        _LLM_TEST_TIMEOUT = 30   # 诊断单独超时, 避免 Ollama 冷启动卡死 180s
         try:
             chat_agent = _mod("chat")
             if chat_agent is None:
-                results.append({"step": 2, "name": "LLM 大模型",
-                                "ok": False, "detail": "chat 模块未加载",
-                                "ms": int((time.time() - t0) * 1000)})
+                r = {"step": 2, "name": "LLM 大模型", "ok": False,
+                     "detail": "chat 模块未加载",
+                     "ms": int((time.time() - t0) * 1000)}
             else:
+                from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FTimeout
                 backend = chat_agent.backend
-                resp = backend.chat(
+                _exec = ThreadPoolExecutor(max_workers=1)
+                _fut = _exec.submit(backend.chat,
                     messages=[{"role": "user", "content": "ping, 回复 OK"}],
-                    tools=[],
-                )
+                    tools=[])
+                try:
+                    resp = _fut.result(timeout=_LLM_TEST_TIMEOUT)
+                except _FTimeout:
+                    r = {"step": 2, "name": "LLM 大模型", "ok": False,
+                         "detail": f"{type(backend).__name__} 响应超时 ({_LLM_TEST_TIMEOUT}s), 请确认模型已加载",
+                         "ms": int((time.time() - t0) * 1000)}
+                    results.append(r); _log_step(r)
+                    _exec.shutdown(wait=False)
+                    return jsonify({"ok": False, "summary": "LLM 超时", "results": results})
+                _exec.shutdown(wait=False)
                 content = resp.get("content", "") or ""
                 ok = bool(content)
-                results.append({"step": 2, "name": "LLM 大模型",
-                                "ok": ok,
-                                "detail": f"{type(backend).__name__} → {content[:60] or '(空回复)'}",
-                                "ms": int((time.time() - t0) * 1000),
-                                "extra": {"backend": type(backend).__name__,
-                                          "model": getattr(backend, "model", None)}})
+                r = {"step": 2, "name": "LLM 大模型", "ok": ok,
+                     "detail": f"{type(backend).__name__} → {content[:60] or '(空回复)'}",
+                     "ms": int((time.time() - t0) * 1000)}
         except Exception as e:
-            results.append({"step": 2, "name": "LLM 大模型",
-                            "ok": False,
-                            "detail": str(e)[:200],
-                            "ms": int((time.time() - t0) * 1000)})
+            r = {"step": 2, "name": "LLM 大模型", "ok": False,
+                 "detail": str(e)[:200],
+                 "ms": int((time.time() - t0) * 1000)}
+        results.append(r); _log_step(r)
 
         # ── 3. TTS: 测文本转语音 ──────────────────────────
-        steps.append("3. TTS 语音合成")
         t0 = time.time()
         try:
             tts_mod = _mod("tts")
             if tts_mod is None:
-                results.append({"step": 3, "name": "TTS 语音合成",
-                                "ok": False, "detail": "tts 模块未加载",
-                                "ms": int((time.time() - t0) * 1000)})
+                r = {"step": 3, "name": "TTS 语音合成", "ok": False,
+                     "detail": "tts 模块未加载",
+                     "ms": int((time.time() - t0) * 1000)}
             else:
-                # 先看模块类型和已初始化状态
                 tts_type = type(tts_mod).__name__
-                # EdgeTTS / Piper 等都有 speak 或 speak_async 方法
                 has_speak = hasattr(tts_mod, "speak") or hasattr(tts_mod, "speak_async")
-                # 尝试轻量探测: 只调初始化/健康检查, 不真的播声音
                 ok = bool(has_speak)
                 detail_parts = [f"module={tts_type}"]
                 if hasattr(tts_mod, "mode"):
                     detail_parts.append(f"mode={tts_mod.mode}")
                 if hasattr(tts_mod, "voice") and tts_mod.voice:
                     detail_parts.append(f"voice={tts_mod.voice}")
-                results.append({"step": 3, "name": "TTS 语音合成",
-                                "ok": ok,
-                                "detail": " ".join(detail_parts),
-                                "ms": int((time.time() - t0) * 1000)})
+                r = {"step": 3, "name": "TTS 语音合成", "ok": ok,
+                     "detail": " ".join(detail_parts),
+                     "ms": int((time.time() - t0) * 1000)}
         except Exception as e:
-            results.append({"step": 3, "name": "TTS 语音合成",
-                            "ok": False,
-                            "detail": str(e)[:200],
-                            "ms": int((time.time() - t0) * 1000)})
+            r = {"step": 3, "name": "TTS 语音合成", "ok": False,
+                 "detail": str(e)[:200],
+                 "ms": int((time.time() - t0) * 1000)}
+        results.append(r); _log_step(r)
 
         # ── 4. Skills: 测本地技能注册 ──────────────────────────
-        steps.append("4. Skills 本地技能")
         t0 = time.time()
         try:
             sm = _mod("skill_manager")
             if sm is None:
-                results.append({"step": 4, "name": "Skills 本地技能",
-                                "ok": False, "detail": "skill_manager 未加载",
-                                "ms": int((time.time() - t0) * 1000)})
+                r = {"step": 4, "name": "Skills 本地技能", "ok": False,
+                     "detail": "skill_manager 未加载",
+                     "ms": int((time.time() - t0) * 1000)}
             else:
                 tools = sm.list()
-                # 不真的 execute, 只检查有注册
                 ok = len(tools) > 0
-                results.append({"step": 4, "name": "Skills 本地技能",
-                                "ok": ok,
-                                "detail": f"已注册 {len(tools)} 个: {', '.join(tools) if tools else '(无)'}",
-                                "ms": int((time.time() - t0) * 1000),
-                                "extra": {"tools": tools}})
+                r = {"step": 4, "name": "Skills 本地技能", "ok": ok,
+                     "detail": f"已注册 {len(tools)} 个: {', '.join(tools) if tools else '(无)'}",
+                     "ms": int((time.time() - t0) * 1000)}
         except Exception as e:
-            results.append({"step": 4, "name": "Skills 本地技能",
-                            "ok": False,
-                            "detail": str(e)[:200],
-                            "ms": int((time.time() - t0) * 1000)})
+            r = {"step": 4, "name": "Skills 本地技能", "ok": False,
+                 "detail": str(e)[:200],
+                 "ms": int((time.time() - t0) * 1000)}
+        results.append(r); _log_step(r)
 
         all_ok = all(r["ok"] for r in results)
-        log.add("sys", f"系统诊断: {'✅ 全部通过' if all_ok else '❌ 有失败'}  ({sum(r['ok'] for r in results)}/4)")
+        passed = sum(r["ok"] for r in results)
+        shared_log.add("sys", f"🔍 系统诊断完成: {'✅ 全部通过' if all_ok else '⚠️ 有失败'} ({passed}/4) — 看上方逐条结果")
         return jsonify({"ok": all_ok, "results": results,
-                        "summary": f"{sum(r['ok'] for r in results)}/4 通过"})
+                        "summary": f"{passed}/4 通过"})
 
     # ========== /api/tts ==========
     @app.route("/api/tts", methods=["POST"])
@@ -1059,7 +1230,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
             return jsonify({"ok": False, "note": "text 必填"}), 400
         if tts:
             tts.speak_async(text)
-            log.add("tts", f"朗读: {text[:30]}")
+            shared_log.add("tts", f"朗读: {text[:30]}")
             return jsonify({"ok": True})
         return jsonify({"ok": False, "note": "tts 未连接"}), 503
 
@@ -1078,9 +1249,9 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
             asr.paused = True          # 暂停后台语音主循环, 别抢麦克风
             asr.abort_listen()
             try:
-                log.add("asr", "开始识别 (面板触发, 自动收音, 最多 6s)")
+                shared_log.add("asr", "开始识别 (面板触发, 自动收音, 最多 6s)")
                 asr_job["result"] = asr.listen(timeout=6, auto=True, exclusive=True)
-                log.add("asr", f"识别结果: {asr_job['result'] or '(没听清)'}")
+                shared_log.add("asr", f"识别结果: {asr_job['result'] or '(没听清)'}")
             except Exception as e:
                 asr_job["result"] = f"识别异常: {e}"
             finally:
@@ -1114,13 +1285,13 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
         def work():
             try:
                 # 智能心跳守护: 轮询每个 stage, 给各自合理的超时预算
-                # speaking→listening ≤ 15s (TTS speak)
-                # listening→thinking ≤ 15s (ASR listen 实际不会超过 timeout=12)
-                # thinking→speaking_reply ≤ 75s (豆包 60s timeout + 余量)
+                # speaking→listening ≤ 15s (TTS speak 同步阻塞, 播完才返回)
+                # listening→thinking ≤ 60s (12s 录音 + 30s whisper POST + 用户说话延迟)
+                # thinking→speaking_reply ≤ 90s (豆包 60s / Ollama 冷启动 20s + 余量)
                 # speaking_reply→done ≤ 15s (TTS 播报)
                 _STAGE_BUDGET = {
-                    "speaking": 15, "listening": 18,
-                    "thinking": 75, "speaking_reply": 15,
+                    "speaking": 20, "listening": 60,
+                    "thinking": 90, "speaking_reply": 20,
                 }
 
                 def _guard_heartbeat():
@@ -1148,8 +1319,10 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
                 asr.paused = True          # 暂停后台语音主循环, 别抢麦克风
                 asr.abort_listen()
                 tts.speak(prompt)
+                # 等喇叭余音消散, 避免 TTS 刚播完 VAD 就把喇叭尾音当人声
+                time.sleep(1.0)
                 voice_job["stage"] = "listening"
-                text = asr.listen(timeout=12, auto=True, exclusive=True)
+                text = asr.listen(timeout=15, auto=True, exclusive=True)
                 voice_job.update({
                     "text": text,
                     "peak": asr.last_debug.get("peak"),
@@ -1166,7 +1339,7 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
                     voice_job["stage"] = "speaking_reply"
                     if not resp.reply_spoken:
                         tts.speak(resp.reply, resp.emotion)
-                log.add("voice_test",
+                shared_log.add("voice_test",
                         f"识别: {text or '(没听清)'} | 峰值 {voice_job['peak']} "
                         f"阈值 {voice_job['threshold']}")
             except Exception as e:

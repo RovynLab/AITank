@@ -11,6 +11,7 @@ from __future__ import annotations
 import sys
 import os
 import re
+import time
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -23,6 +24,14 @@ if _ROOT not in sys.path:
 from petcar import config
 from petcar.core.llm_backends import LLMBackend, create_llm_backend
 from petcar.core.skill_manager import SkillManager
+
+# 延迟导入: 等 flask_app 被 import 后再获取 shared_log, 避免初始化顺序问题
+def _log(kind: str, msg: str):
+    try:
+        from petcar.api.flask_app import shared_log
+        shared_log.add(kind, msg)
+    except Exception:
+        print(f"[{kind}] {msg}")
 
 
 @dataclass
@@ -143,6 +152,7 @@ class ChatAgent:
             name, args, reply = local
             immediate_stop = name == "move" and args.get("direction") == "stop"
             spoken = False
+            skill_t0 = time.monotonic()
             if immediate_stop:
                 self.skills.execute(name, **args)
             else:
@@ -151,6 +161,7 @@ class ChatAgent:
                         before_action(reply, "happy")
                         spoken = True
                     self.skills.execute(name, **args)
+            skill_ms = int((time.monotonic() - skill_t0) * 1000)
             # An unrelated slow LLM request must not delay a local command.
             if self._lock.acquire(blocking=False):
                 try:
@@ -162,6 +173,7 @@ class ChatAgent:
                 finally:
                     self._lock.release()
             print(f"[ChatAgent] 本地指令 → {name} {args}")
+            _log("skill", f"⚡ 本地指令: {name}{args} → {reply[:30]} ({skill_ms}ms)")
             return ChatResponse(reply=reply, emotion="happy",
                                 tools_called=[name], reply_spoken=spoken)
 
@@ -180,9 +192,12 @@ class ChatAgent:
                 tools = self.skills.list_tool_specs()
 
                 try:
+                    llm_t0 = time.monotonic()
                     result = self.backend.chat(messages, tools)
+                    llm_ms = int((time.monotonic() - llm_t0) * 1000)
                 except Exception as e:
                     print(f"[ChatAgent] LLM 调用失败: {e}")
+                    _log("llm", f"❌ LLM 调用失败: {e}")
                     self._messages.append({
                         "role": "assistant",
                         "content": f"抱歉，我好像出了点小问题... ({e})",
@@ -195,6 +210,7 @@ class ChatAgent:
                 content = result.get("content", "")
                 tool_calls = result.get("tool_calls", [])
                 final_content = content
+                _log("llm", f"LLM ← {len(content)} chars, {len(tool_calls)} tool_calls ({llm_ms}ms)")
 
                 if tool_calls:
                     # 检测是否有重复的 tool_call (name + args 完全相同)
@@ -248,8 +264,11 @@ class ChatAgent:
                             acknowledgement = acknowledgements[name]
                             before_action(acknowledgement, "happy")
                             spoken_replies.append(acknowledgement)
+                        tool_t0 = time.monotonic()
                         tool_result = self.skills.execute(name, **args)
+                        tool_ms = int((time.monotonic() - tool_t0) * 1000)
                         print(f"[ChatAgent]   → {tool_result[:80]}")
+                        _log("skill", f"🔧 {name}{args} → {str(tool_result)[:40]} ({tool_ms}ms)")
 
                         self._messages.append({
                             "role": "tool",

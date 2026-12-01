@@ -292,6 +292,15 @@ input[type=range]::-webkit-slider-thumb {
   border-radius: 10px; padding: 9px 14px; color: var(--text); font-size:14px;
 }
 .chat-row input[type=text]:focus { outline:none; border-color: var(--accent); }
+.log-console {
+  background: #06090d;
+  border:1px solid var(--card-border);
+  border-radius: 10px;
+  height: 380px;
+  overflow-y:auto;
+  font-family: var(--mono); font-size: 12px;
+  padding: 10px 12px;
+}
 .chat-reply {
   margin-top:12px; background: var(--accent-dim);
   border:1px solid rgba(52,211,153,.25);
@@ -349,14 +358,6 @@ input[type=range]::-webkit-slider-thumb {
 .voice-detail summary { cursor:pointer; }
 .voice-detail div { margin-top:4px; line-height:1.7; }
 @media (max-width:720px) { .voice-grid { grid-template-columns:1fr; } }
-.log-console {
-  background: #06090d;
-  border:1px solid var(--card-border);
-  border-radius: 10px;
-  height: 240px; overflow-y:auto;
-  font-family: var(--mono); font-size: 12px;
-  padding: 10px 12px;
-}
 .log-console::-webkit-scrollbar { width:6px; }
 .log-console::-webkit-scrollbar-thumb { background: rgba(255,255,255,.15); border-radius:99px; }
 .log-line { padding: 2px 0; color: #9fb0c3; display:flex; gap:8px; }
@@ -471,9 +472,30 @@ input[type=range]::-webkit-slider-thumb {
   #card-color, #card-pid, #card-detect { grid-column: 1/-1; }
   .move-grid { grid-template-columns: 1fr; }
 }
+
+/* ---------- 单控制者锁提示条 ---------- */
+#owner-bar {
+  position: fixed; top: 0; left: 0; right: 0; z-index: 9999;
+  padding: 0; font-size: 13px;
+  transform: translateY(-100%); transition: transform .25s;
+  background: #2b2b3a; color: #aaa; text-align: center;
+}
+#owner-bar.show { transform: translateY(0); }
+#owner-bar.owner { background: #1e3a2a; color: #7fbf8f; }
+#owner-bar.stolen {
+  background: #5a1e1e; color: #ff9a9a; padding: 10px 14px;
+  display: flex; align-items: center; justify-content: center; gap: 12px;
+}
+#owner-bar.stolen button {
+  background: #ff6b6b; color: #fff; border: none; border-radius: 6px;
+  padding: 5px 14px; font-size: 13px; cursor: pointer; font-weight: 600;
+}
+#owner-bar.stolen button:hover { background: #ff5252; }
 </style>
 </head>
 <body>
+
+<div id="owner-bar"><span id="owner-bar-text">等待建立会话…</span></div>
 
 <div class="grid">
 
@@ -731,7 +753,10 @@ input[type=range]::-webkit-slider-thumb {
 
   <!-- ===== 日志 ===== -->
   <div class="card" id="card-logs">
-    <h2>📜 日志 <span class="tag">最近 50 条</span><button class="btn ghost" style="margin-left:auto;padding:3px 12px;font-size:11px" onclick="clearLogs()">清空</button></h2>
+    <h2>📜 日志 <span class="tag">最近 50 条</span>
+      <button class="btn ghost" style="padding:3px 12px;font-size:11px;margin-left:8px" onclick="runSystemTest()" id="btn-sys-test">🔍 系统诊断</button>
+      <button class="btn ghost" style="padding:3px 12px;font-size:11px" onclick="clearLogs()">清空</button>
+    </h2>
     <div class="log-console" id="log-console"></div>
   </div>
 
@@ -763,7 +788,98 @@ input[type=range]::-webkit-slider-thumb {
 
 <script>
 const $ = id => document.getElementById(id);
-const api = (url, opts) => fetch(url, opts).then(r => r.json());
+
+// ---------- 单控制者锁 ----------
+let _isOwner = false;
+let _ownerHeartTimer = null;
+let _ownerStolen = false;
+
+async function claimOwner() {
+  try {
+    const r = await fetch('/api/claim');
+    const j = await r.json();
+    if (j.ok) {
+      _isOwner = true;
+      _ownerStolen = false;
+      const bar = $('owner-bar');
+      if (bar) {
+        bar.innerHTML = '<span id="owner-bar-text">✅ 当前浏览器持有控制权</span>';
+        bar.classList.remove('show', 'stolen');
+        bar.classList.add('owner');
+      }
+      // claim 本身就更新了 last_ts, 从现在起定期心跳
+      clearInterval(_ownerHeartTimer);
+      _ownerHeartTimer = setInterval(ownerHeartbeat, 30000);
+    }
+  } catch (e) {
+    console.warn('claim 失败:', e);
+  }
+}
+
+async function ownerHeartbeat() {
+  try {
+    const r = await fetch('/api/heartbeat');
+    if (r.status === 403) {
+      _markStolen();
+    }
+  } catch (e) {}
+}
+
+function _markStolen() {
+  _isOwner = false;
+  _ownerStolen = true;
+  clearInterval(_ownerHeartTimer);
+  _ownerHeartTimer = null;
+  // 接管提示条 + 夺回按钮
+  const bar = $('owner-bar');
+  if (bar) {
+    bar.classList.remove('owner');
+    bar.classList.add('show', 'stolen');
+    bar.innerHTML = '';
+    const msg = document.createElement('span');
+    msg.textContent = '⚠️ 此面板已被其他浏览器接管, 当前为只读模式';
+    const btn = document.createElement('button');
+    btn.textContent = '我要夺回控制权';
+    btn.onclick = tryReclaim;
+    bar.appendChild(msg);
+    bar.appendChild(btn);
+  }
+  // 停掉视频流
+  const v = $('video-img');
+  if (v && v.src && !v.src.includes('/api/health')) {
+    v.dataset.stolenSrc = v.src;
+    v.src = '';
+  }
+}
+
+function tryReclaim() {
+  claimOwner().then(() => {
+    if (_isOwner) {
+      toast('已夺回控制权 ✓');
+      // 恢复视频流
+      const v = $('video-img');
+      if (v && v.dataset.stolenSrc) {
+        v.src = v.dataset.stolenSrc + '?t=' + Date.now();
+        delete v.dataset.stolenSrc;
+      } else if (v) {
+        v.src = '/api/video_feed?t=' + Date.now();
+      }
+    } else {
+      toast('夺回失败, 对方仍在使用', true);
+    }
+  });
+}
+
+// api() 封装: fetch + json + stolen 拦截
+const api = (url, opts) => fetch(url, opts).then(r => {
+  if (r.status === 403) {
+    return r.json().then(j => {
+      if (j && j.error === 'controller_stolen') _markStolen();
+      return j;
+    });
+  }
+  return r.json();
+});
 
 /* ---------- Toast ---------- */
 function toast(msg, err=false) {
@@ -1630,6 +1746,24 @@ function pollLogs() {
 }
 function clearLogs() { $('log-console').innerHTML = ''; }
 
+/* ---------- 系统诊断 ---------- */
+function runSystemTest() {
+  const btn = $('btn-sys-test');
+  if (btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = '检测中...';
+  toast('🔍 开始系统诊断 (ASR → LLM → TTS → Skills)，结果会写到日志里...');
+  api('/api/system_test').then(d => {
+    if (d.ok) toast(`✅ ${d.summary} — 全部通过，看日志面板逐条结果`);
+    else toast(`⚠️ ${d.summary} — 有失败，看日志面板定位问题`, true);
+  }).catch(err => {
+    toast('❌ 诊断请求失败: ' + (err.message || err), true);
+  }).finally(() => {
+    btn.disabled = false;
+    btn.textContent = '🔍 系统诊断';
+  });
+}
+
 /* ---------- 状态轮询 ---------- */
 function fmtUptime(s) {
   const m = Math.floor(s/60), h = Math.floor(m/60);
@@ -1685,12 +1819,16 @@ function pollStatus() {
   });
 }
 
-speedInput($('speed-slider'));
-loadDetectors(); loadColorCfg();
-api('/api/track').then(pidSync).catch(() => {});
-pollStatus(); pollLogs(); loadActions();
-setInterval(pollStatus, 1000);
-setInterval(pollLogs, 1500);
+// 成为控制者 + 初始化 (claim 必须先完成, 否则后续写操作会被 403)
+(async function initApp() {
+  await claimOwner();
+  speedInput($('speed-slider'));
+  loadDetectors(); loadColorCfg();
+  api('/api/track').then(pidSync).catch(() => {});
+  pollStatus(); pollLogs(); loadActions();
+  setInterval(pollStatus, 1000);
+  setInterval(pollLogs, 1500);
+})();
 
 // —— 积木页视频活跃 → 中控面板自动暂停自己的视频, 省带宽/CPU ——
 (function blockVideoGuard() {

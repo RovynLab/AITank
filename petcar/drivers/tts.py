@@ -10,6 +10,7 @@ from __future__ import annotations
 import sys
 import os
 import re
+import time
 import json
 import asyncio
 import hashlib
@@ -23,6 +24,14 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from petcar import config
+
+# 延迟导入: 等 flask_app 被 import 后再获取 shared_log, 避免初始化顺序问题
+def _log(kind: str, msg: str):
+    try:
+        from petcar.api.flask_app import shared_log
+        shared_log.add(kind, msg)
+    except Exception:
+        print(f"[{kind}] {msg}")
 
 
 class TTSDriver:
@@ -284,6 +293,7 @@ class TTSDriver:
         with self._speak_lock:
             self._stop_requested.clear()
             self._speaking.set()
+            t0 = time.time()
             try:
                 if self._stop_requested.is_set():
                     return
@@ -302,6 +312,10 @@ class TTSDriver:
                     self._speak_pyttsx3(text)
             finally:
                 self._speaking.clear()
+            # 记录 TTS 耗时 (在 finally 之后, 确保 speaking 状态已清理)
+            dt_ms = int((time.time() - t0) * 1000)
+            mode_used = self.mode + ("·被打断" if self._stop_requested.is_set() else "")
+            _log("tts", f"[{mode_used}] {text[:40]} ({dt_ms}ms)")
 
     def is_speaking(self) -> bool:
         return self._speaking.is_set()

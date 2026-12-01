@@ -22,6 +22,14 @@ if _ROOT not in sys.path:
 
 from petcar import config
 
+# 延迟导入: 等 flask_app 被 import 后再获取 shared_log, 避免初始化顺序问题
+def _log(kind: str, msg: str):
+    try:
+        from petcar.api.flask_app import shared_log
+        shared_log.add(kind, msg)
+    except Exception:
+        print(f"[{kind}] {msg}")
+
 
 class LLMBackend(ABC):
     """LLM 后端抽象基类"""
@@ -72,13 +80,16 @@ class OllamaBackend(LLMBackend):
             payload["tools"] = tools
 
         with self._lock:
+            t0 = time.time()
             try:
                 resp = requests.post(url, json=payload, timeout=config.LLM_TIMEOUT)
                 resp.raise_for_status()
                 data = resp.json()
             except Exception as e:
                 print(f"[Ollama] 调用失败: {e}")
+                _log("llm", f"❌ Ollama 调用失败: {e}")
                 raise
+        dt = int((time.time() - t0) * 1000)
 
         msg = data.get("message", {})
         content = msg.get("content", "")
@@ -97,6 +108,7 @@ class OllamaBackend(LLMBackend):
                 "arguments": args,
             })
 
+        print(f"[Ollama] ← {len(content)} chars, {len(tool_calls)} tool_calls, {dt}ms")
         return {"content": content, "tool_calls": tool_calls}
 
 
@@ -142,11 +154,17 @@ class DoubaoBackend(LLMBackend):
         try:
             resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
         except requests.exceptions.Timeout:
-            raise RuntimeError(f"豆包请求超时 ({timeout}s), 检查板子网络是否连通 ark.cn-beijing.volces.com")
+            msg = f"豆包请求超时 ({timeout}s), 检查板子网络是否连通 ark.cn-beijing.volces.com"
+            _log("llm", f"❌ Doubao 超时: {msg}")
+            raise RuntimeError(msg)
         except requests.exceptions.ConnectionError as e:
-            raise RuntimeError(f"豆包连接失败: {e} (板子可能没联网或 DNS 解析不到火山引擎)")
+            msg = f"豆包连接失败: {e} (板子可能没联网或 DNS 解析不到火山引擎)"
+            _log("llm", f"❌ Doubao 连接失败: {msg}")
+            raise RuntimeError(msg)
         except Exception as e:
-            raise RuntimeError(f"豆包请求异常: {e}")
+            msg = f"豆包请求异常: {e}"
+            _log("llm", f"❌ Doubao 异常: {msg}")
+            raise RuntimeError(msg)
 
         dt = round(time.time() - t0, 2)
         if resp.status_code != 200:

@@ -28,6 +28,14 @@ if _ROOT not in sys.path:
 
 from petcar import config
 
+# 延迟导入: 等 flask_app 被 import 后再获取 shared_log, 避免初始化顺序问题
+def _log(kind: str, msg: str):
+    try:
+        from petcar.api.flask_app import shared_log
+        shared_log.add(kind, msg)
+    except Exception:
+        print(f"[{kind}] {msg}")
+
 
 class _SpeechGate:
     """RMS gate without a deaf calibration period at the start of a sentence."""
@@ -72,6 +80,7 @@ class ASRDriver:
         self.paused = False
         self._lock = threading.Lock()
         self._abort = threading.Event()   # 打断正在进行的收音 (面板要独占麦克风)
+        self._last_aborted = False        # 最近一次 listen() 是不是被 abort 打断的
         self._audio_queue: "queue.Queue[bytes]" = queue.Queue()
         self._running = False
         self._service_ok = False
@@ -167,10 +176,12 @@ class ASRDriver:
             if not exclusive and self._abort.is_set():
                 return None
             self._abort.clear()
+            self._last_aborted = False   # 每次新 listen 清零, _listen_whisper 里会设 True 表示被 abort
             return self._listen_whisper(timeout, force_auto=auto)
 
     def abort_listen(self):
         """打断当前这次收音, 让出麦克风 (面板点按钮时先调它, 不用等满超时)"""
+        self._last_aborted = True   # 让 VoiceIO 知道是被打断不是没听清
         self._abort.set()
 
     def release(self):
@@ -280,7 +291,10 @@ class ASRDriver:
                         if state == "done":
                             break
                 if self._abort.is_set():
+                    # 这里也设一下 (防御性), 真正的源头是 abort_listen()
+                    self._last_aborted = True
                     return None
+                # 正常 VAD 超时/没说话 → _last_aborted 保持 listen() 入口清的 False, 别在这里改
                 if not started:
                     print(f"[ASR] 未检测到人声 (峰值 {peak:.4f} / 阈值 {threshold:.4f})")
                     self.last_debug = {"ms": 0, "peak": round(peak, 4),
@@ -340,6 +354,7 @@ class ASRDriver:
             # ── HTTP POST 到 whisper_service ──────────────────
             import requests
             url = config.WHISPER_SERVICE_URL.rstrip("/") + "/transcribe"
+            whisper_t0 = time.time()
             try:
                 with open(wav_path, "rb") as f:
                     r = requests.post(
@@ -348,6 +363,7 @@ class ASRDriver:
                         data={"language": config.WHISPER_LANG},
                         timeout=30,    # 单次识别不会太长
                     )
+                whisper_ms = int((time.time() - whisper_t0) * 1000)
                 if r.status_code == 200:
                     data = r.json()
                     text = data.get("text", "").strip()
@@ -357,24 +373,31 @@ class ASRDriver:
                         "elapsed": data.get("elapsed"),
                         "language": data.get("language"),
                     })
+                    if text:
+                        _log("asr", f"whisper → '{text}' ({whisper_ms}ms)")
                     return text if text else None
                 elif r.status_code == 503:
                     print(f"[ASR] whisper_service 返回 503: {r.json().get('detail')}")
+                    _log("asr", f"whisper 503: {r.json().get('detail')} ({whisper_ms}ms)")
                     self._service_ok = False
                     return None
                 else:
                     print(f"[ASR] whisper_service HTTP {r.status_code}: {r.text[:200]}")
+                    _log("asr", f"whisper HTTP {r.status_code} ({whisper_ms}ms)")
                     return None
             except requests.ConnectionError:
                 print(f"[ASR] whisper_service 连接失败 ({url}), "
                       f"请检查: sudo systemctl status aitank-whisper")
+                _log("asr", f"❌ whisper 连接失败 ({url})")
                 self._service_ok = False
                 return None
             except requests.Timeout:
                 print(f"[ASR] whisper_service 超时 (30s)")
+                _log("asr", f"❌ whisper 超时 (30s)")
                 return None
             except Exception as e:
                 print(f"[ASR] 识别请求异常: {e}")
+                _log("asr", f"❌ whisper 异常: {e}")
                 return None
             finally:
                 try:
