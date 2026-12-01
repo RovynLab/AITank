@@ -78,11 +78,19 @@ class _ModeManager:
 
             # 起新的生产者
             if new_mode == Mode.VOICE and self.voice is not None:
-                self._log("  → start VoiceIO")
+                self._log("  → start VoiceIO (含 LLM ensure_ready)")
                 try:
-                    self.voice.start()
+                    ok = self.voice.start()
+                    if not ok:
+                        self._log("  → VoiceIO.start() 返回 False (LLM 未就绪?), 回退到 PANEL")
+                        # start 失败说明 LLM 加载挂了, 不让进 VOICE 模式
+                        self._mode = Mode.PANEL
+                        return Mode.PANEL
                 except Exception as e:
                     print(f"[ModeManager] voice.start() 异常: {e}")
+                    self._log(f"  → VoiceIO.start() 异常: {e}, 回退到 PANEL")
+                    self._mode = Mode.PANEL
+                    return Mode.PANEL
 
             # BLOCK 模式下, Flask 路由里的 action/start 会按需 start BlockRuntime
             # 这里只要确保它是 shutdown 状态就行

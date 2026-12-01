@@ -11,6 +11,11 @@
 <script src="/static/blocks/vendor/blockly/msg/zh-hans.js"></script>
 </head>
 <body>
+<!-- 控制权 banner: 被夺走时显示, 带夺回按钮 -->
+<div id="owner-bar" class="owner-bar hidden">
+  <span id="owner-bar-msg"></span>
+  <button id="owner-bar-btn" class="btn ghost"></button>
+</div>
 <div class="app">
   <header class="topbar">
     <div class="brand">
@@ -61,13 +66,6 @@
       <div class="status-row">
         <span id="stateBadge" class="badge idle">空闲</span>
         <span id="elapsed" class="elapsed">0.0s</span>
-      </div>
-
-      <div class="sees">
-        <span class="sees-label">当前识别</span>
-        <span id="see-face" class="chip">人脸</span>
-        <span id="see-tennis" class="chip">网球</span>
-        <span id="color-chips"></span>
       </div>
 
       <div class="console-header">

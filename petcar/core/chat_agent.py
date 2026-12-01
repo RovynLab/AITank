@@ -136,6 +136,21 @@ class ChatAgent:
         # 重建 system prompt (让 LLM 看到新工具)
         self._build_system_prompt()
 
+    def ensure_backend_ready(self, progress_cb=None) -> bool:
+        """
+        确保 LLM backend 可用 (Ollama 需启动进程 + 预加载模型)。
+        切 VOICE 模式时显式调用, 期间可显示 loading 动画。
+        手动本地指令 / 工具调用不走 LLM, 不需要调这个。
+        """
+        if not self.backend:
+            _log("llm", "⚠️ ChatAgent 无 backend, 无法 ensure_ready")
+            return False
+        try:
+            return self.backend.ensure_ready(progress_cb=progress_cb)
+        except Exception as e:
+            _log("llm", f"❌ ensure_ready 异常: {e}")
+            return False
+
     # ========================================================================
     def chat(self, user_text: str, max_tool_rounds: int = 3,
              before_action=None) -> ChatResponse:
@@ -176,6 +191,14 @@ class ChatAgent:
             _log("skill", f"⚡ 本地指令: {name}{args} → {reply[:30]} ({skill_ms}ms)")
             return ChatResponse(reply=reply, emotion="happy",
                                 tools_called=[name], reply_spoken=spoken)
+
+        # LLM 路径: 先确保 backend 就绪 (Ollama 需启动进程 + 预加载模型)
+        # 放在 lock 外面, 避免模型加载期间占住消息历史锁
+        if not self.ensure_backend_ready():
+            return ChatResponse(
+                reply="LLM 服务暂时不可用，请稍后再试或检查后端配置",
+                emotion="neutral",
+            )
 
         with self._lock:
             self._messages.append({"role": "user", "content": user_text})

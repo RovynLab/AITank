@@ -1148,6 +1148,56 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
         shared_log.add("sys", "配置已恢复默认值")
         return jsonify({"ok": True, **snap})
 
+    # ========== /api/llm_status (轻量 LLM 状态) ==========
+    @app.route("/api/llm_status", methods=["GET"])
+    def llm_status():
+        """返回 LLM 后端状态 (进程是否存活 / 模型是否已加载)"""
+        info = {
+            "backend": config.LLM_BACKEND,
+            "type": None,
+            "alive": None,
+            "model_loaded": None,
+            "host": config.OLLAMA_HOST,
+            "model": config.OLLAMA_MODEL,
+            "doubao_key_set": bool(config.DOUBAO_API_KEY),
+        }
+        if chat and chat.backend:
+            info["type"] = type(chat.backend).__name__
+            # Ollama: 检测 HTTP 可达 + 模型加载标记
+            if info["type"] == "OllamaBackend":
+                info["alive"] = chat.backend._check_alive()
+                info["model_loaded"] = getattr(chat.backend, "_model_loaded", False)
+            else:
+                # Doubao 等云端: 不做连通性检测, 由 llm_test 完成
+                info["alive"] = True
+                info["model_loaded"] = True
+        return jsonify(info)
+
+    # ========== /api/llm_ensure (手动触发 LLM 加载) ==========
+    @app.route("/api/llm_ensure", methods=["POST"])
+    def llm_ensure():
+        """
+        手动触发 LLM ensure_ready (切 VOICE 模式前可预加载)。
+        成功后 Ollama 进程和模型都常驻内存, 直到 petcar 进程退出。
+        """
+        if not chat or not chat.backend:
+            return jsonify({"ok": False, "error": "ChatAgent 未初始化"}), 503
+        if type(chat.backend).__name__ != "OllamaBackend":
+            return jsonify({"ok": True, "info": f"后端 {type(chat.backend).__name__} 无需本地加载"})
+
+        t0 = time.time()
+        def _progress(kind, msg):
+            shared_log.add("llm", f"⏳ [{kind}] {msg}")
+
+        ok = chat.ensure_backend_ready(progress_cb=_progress)
+        dt = int((time.time() - t0) * 1000)
+        return jsonify({
+            "ok": ok,
+            "ms": dt,
+            "alive": chat.backend._check_alive(),
+            "model_loaded": getattr(chat.backend, "_model_loaded", False),
+        })
+
     # ========== /api/llm_test (一键测豆包连通性) ==========
     @app.route("/api/llm_test", methods=["POST", "GET"])
     def llm_test():
@@ -1517,6 +1567,14 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
         if block_service is None and new_mode == Mode.BLOCK:
             return jsonify({"ok": False, "error": "block_service 未初始化"}), 503
         old = mode_mgr.switch(new_mode)
+        # 如果 mode_mgr 因为 VoiceIO.start() 失败而回退到 PANEL, 返回错误
+        if mode_mgr.mode != new_mode:
+            return jsonify({
+                "ok": False,
+                "error": f"切换到 {new_mode.value} 失败 (LLM 加载未就绪?), 当前仍为 {mode_mgr.mode.value}",
+                "mode": mode_mgr.mode.value,
+                "previous": old.value,
+            }), 503
         return jsonify({"ok": True, "mode": new_mode.value, "previous": old.value})
 
     return app

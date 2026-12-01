@@ -124,6 +124,15 @@ PIPER_PITCH = float(os.environ.get("PETCAR_PIPER_PITCH", "1.15"))
 # 云端合成超时(秒), 超时即降级本地 piper, 避免断网时说一句话等很久
 EDGE_TIMEOUT = float(os.environ.get("PETCAR_EDGE_TIMEOUT", "10"))
 
+# ---- TTS 文件缓存 ----
+# 开关: 关掉时完全绕过缓存, 每次都重新合成
+TTS_CACHE_ENABLED = os.environ.get("PETCAR_TTS_CACHE", "1") != "0"
+# 缓存目录: edge / piper / espeak 各自放子目录
+TTS_CACHE_DIR     = os.environ.get("PETCAR_TTS_CACHE_DIR",
+                                   os.path.join(os.path.expanduser("~"), ".petcar", "tts_cache"))
+# 磁盘缓存上限 (MB), 超过时自动淘汰最久没访问的
+TTS_CACHE_MAX_MB  = int(os.environ.get("PETCAR_TTS_CACHE_MAX_MB", "50"))
+
 # ============================================================================
 # MoodEngine 参数
 # ============================================================================

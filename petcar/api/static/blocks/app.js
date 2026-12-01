@@ -17,8 +17,89 @@
   let codePanelVisible = true;  // 代码窗可见性
   let codeTimer = null;
 
+  // --- 控制权管理 ---
+  let _isOwner = true;
+  let _ownerStolen = false;
+  let _ownerHeartTimer = null;
+
   const $ = (id) => document.getElementById(id);
   const consoleEl = $('console');
+
+  // 全局 fetch 封装: 统一处理 403 controller_stolen
+  async function api(url, opts = {}) {
+    const r = await fetch(url, opts);
+    if (r.status === 403) {
+      const j = await r.json().catch(() => ({}));
+      if (j.error === 'controller_stolen') _markStolen();
+      return { ok: false, status: 403, error: j.error, msg: j.msg };
+    }
+    if (r.status === 401) {
+      // no_session / not_claimed — 首次访问还没 session, 允许前端先 claim
+      return { ok: false, status: 401, error: 'no_session', msg: '请先刷新页面' };
+    }
+    if (!r.ok) {
+      let j = {};
+      try { j = await r.json(); } catch (e) {}
+      return { ok: false, status: r.status, ...j };
+    }
+    return r.json();
+  }
+
+  function _showBanner(msg, btnText, btnOnClick) {
+    const bar = $('owner-bar');
+    const m = $('owner-bar-msg');
+    const b = $('owner-bar-btn');
+    if (!bar) return;
+    bar.classList.remove('hidden');
+    m.textContent = msg;
+    b.textContent = btnText || '';
+    b.onclick = btnOnClick || null;
+    b.style.display = btnText ? '' : 'none';
+  }
+  function _hideBanner() {
+    const bar = $('owner-bar');
+    if (bar) bar.classList.add('hidden');
+  }
+
+  function _markStolen() {
+    if (_ownerStolen) return;   // 避免重复
+    _ownerStolen = true;
+    _isOwner = false;
+    if (_ownerHeartTimer) { clearInterval(_ownerHeartTimer); _ownerHeartTimer = null; }
+    appendLog({ ts: nowText(), level: 'warn', text: '🚫 控制权已被其他浏览器夺走（只读模式）' });
+    _showBanner(
+      '⚠️ 小车控制权已被其他浏览器夺走，当前为只读模式',
+      '夺回控制权',
+      tryReclaim
+    );
+    // 如果有程序在跑, 停止前端轮询
+    if (running) stopPolling();
+    running = false;
+  }
+
+  async function tryReclaim() {
+    const j = await api('/api/claim');
+    if (j.ok || j.is_owner) {
+      _isOwner = true;
+      _ownerStolen = false;
+      _hideBanner();
+      appendLog({ ts: nowText(), level: 'info', text: '✅ 已夺回控制权' });
+      _startHeartbeat();
+    } else {
+      appendLog({ ts: nowText(), level: 'warn', text: '夺回失败: ' + (j.msg || '对方仍在使用') });
+    }
+  }
+
+  function _startHeartbeat() {
+    if (_ownerHeartTimer) return;
+    _ownerHeartTimer = setInterval(async () => {
+      const r = await fetch('/api/heartbeat');
+      if (r.status === 403) {
+        const j = await r.json().catch(() => ({}));
+        if (j.error === 'controller_stolen') _markStolen();
+      }
+    }, 30000);
+  }
 
   // ==========================================================================
   // 初始化
@@ -28,27 +109,16 @@
       throw new Error('Blockly 资源加载失败，请检查 static/blocks/vendor/blockly');
     }
 
-    // --- 单控制者锁: 积木页也是写操作, 必须先 claim 控制权 ---
-    try {
-      const r = await fetch('/api/claim');
-      const j = await r.json();
-      if (j.ok) {
-        appendLog({ ts: nowText(), level: 'info', text: '✅ 已获得小车控制权' });
-      } else {
-        appendLog({ ts: nowText(), level: 'warn', text: '⚠️ 控制权获取失败: ' + (j.msg || '请刷新页面重试') });
-      }
-    } catch (e) {
-      appendLog({ ts: nowText(), level: 'warn', text: '⚠️ claim 网络错误: ' + e.message });
+    // --- claim 控制权 ---
+    const claimResult = await api('/api/claim');
+    if (claimResult.ok || claimResult.is_owner) {
+      appendLog({ ts: nowText(), level: 'info', text: '✅ 已获得小车控制权' });
+      _startHeartbeat();
+    } else if (claimResult.error === 'controller_stolen') {
+      _markStolen();
+    } else {
+      appendLog({ ts: nowText(), level: 'warn', text: '⚠️ 控制权获取失败: ' + (claimResult.msg || '请刷新页面重试') });
     }
-    // 启动心跳 (dashboard 是 30s 间隔, 这里一致)
-    setInterval(async () => {
-      try {
-        const r = await fetch('/api/heartbeat');
-        if (r.status === 403) {
-          appendLog({ ts: nowText(), level: 'warn', text: '🚫 控制权已被其他浏览器夺走' });
-        }
-      } catch (e) {}
-    }, 30000);
 
     schema = await fetch('/api/blocks/schema').then((r) => r.json());
     const define = (Blockly.common && Blockly.common.defineBlocksWithJsonArray)
@@ -239,41 +309,53 @@
   // 运行控制
   // ==========================================================================
   async function runProgram() {
-    if (!workspace || running) return;
+    if (!workspace) return;
+    if (running) return;
+    if (!_isOwner) {
+      appendLog({ ts: nowText(), level: 'error', text: '🚫 已失去控制权，无法运行程序。请先点击「夺回控制权」' });
+      return;
+    }
     clearHighlight();
     const program = Blockly.serialization.workspaces.save(workspace);
-    try {
-      const res = await fetch('/api/blocks/run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ program }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.ok) {
-        if (data.errors && data.errors.length) { showErrors(data.errors); }
-        else { appendLog({ ts: nowText(), level: 'error', text: data.message || '运行失败' }); }
-        return;
+    const data = await api('/api/blocks/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ program }),
+    });
+    if (!data.ok) {
+      if (data.error === 'controller_stolen') {
+        // api() 里已经调了 _markStolen(), 这里不重复
+        appendLog({ ts: nowText(), level: 'error', text: '🚫 控制权已被夺走, 无法运行' });
+      } else if (data.errors && data.errors.length) {
+        showErrors(data.errors);
+      } else {
+        appendLog({ ts: nowText(), level: 'error', text: data.message || data.msg || '运行失败' });
       }
-      currentRunId = data.run_id;
-      lastLogId = 0;
-      appendLog({ ts: nowText(), level: 'info', text: `开始运行，共 ${data.blocks} 块积木` });
-      setRunning(true);
-      pollStatusNow();
-    } catch (e) {
-      appendLog({ ts: nowText(), level: 'error', text: '无法连接小车: ' + e });
+      return;
     }
+    currentRunId = data.run_id;
+    lastLogId = 0;
+    appendLog({ ts: nowText(), level: 'info', text: `开始运行，共 ${data.blocks} 块积木` });
+    setRunning(true);
+    pollStatusNow();
   }
 
   async function stopProgram(estop) {
+    if (!_isOwner) {
+      appendLog({ ts: nowText(), level: 'warn', text: '🚫 已失去控制权, 停止请求可能未生效' });
+      return;
+    }
     const url = estop ? '/api/blocks/estop' : '/api/blocks/stop';
-    try {
-      await fetch(url, { method: 'POST' });
+    const data = await api(url, { method: 'POST' });
+    if (data.ok) {
       appendLog({ ts: nowText(), level: estop ? 'warn' : 'info',
                   text: estop ? '已发送急停' : '已发送停止' });
-      pollStatusNow();
-    } catch (e) {
-      appendLog({ ts: nowText(), level: 'error', text: '停止失败: ' + e });
+    } else if (data.error === 'controller_stolen') {
+      appendLog({ ts: nowText(), level: 'warn', text: '🚫 控制权已被夺走, 停止请求未生效' });
+    } else {
+      appendLog({ ts: nowText(), level: 'error', text: '停止失败: ' + (data.msg || data.message || data.error) });
     }
+    pollStatusNow();
   }
 
   function setRunning(value) {

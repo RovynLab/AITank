@@ -34,6 +34,120 @@ def _log(kind: str, msg: str):
         print(f"[{kind}] {msg}")
 
 
+# ============================================================================
+# 文件缓存: 同一句话合成一次, 之后直接播放缓存文件
+# 查找优先级: edge (.mp3) → piper (.wav) → espeak (.wav)
+# 合成引擎各自存自己子目录, 互不干扰
+# ============================================================================
+
+_ENGINE_EXTS = {"edge": ".mp3", "piper": ".wav", "espeak": ".wav"}
+_ENGINE_ORDER = ("edge", "piper", "espeak")
+
+
+class _TTSCache:
+    """磁盘文件缓存, 线程安全, 超上限自动淘汰最久未访问"""
+
+    def __init__(self, enabled: bool, root_dir: str, max_mb: int):
+        self._enabled = enabled
+        self._root = root_dir
+        self._max_bytes = max_mb * 1024 * 1024
+        self._lock = threading.Lock()
+        self._ensure_dirs()
+
+    def _ensure_dirs(self):
+        try:
+            for eng in _ENGINE_EXTS:
+                os.makedirs(os.path.join(self._root, eng), exist_ok=True)
+        except OSError as e:
+            print(f"[TTS Cache] 无法创建缓存目录 {self._root}: {e}")
+            self._enabled = False
+
+    # ---- key 生成 (单一事实来源, 避免多处漂移) ----
+    @staticmethod
+    def make_key(engine: str, text: str, **params) -> str:
+        """同一引擎 + 相同参数 + 相同文本 → 唯一 MD5 key"""
+        sorted_params = "|".join(f"{k}={v}" for k, v in sorted(params.items()))
+        raw = f"{engine}|{sorted_params}|{text}"
+        return hashlib.md5(raw.encode("utf-8")).hexdigest()[:16]
+
+    # ---- 路径 ----
+    def _path(self, engine: str, key: str) -> str:
+        return os.path.join(self._root, engine, f"{key}{_ENGINE_EXTS[engine]}")
+
+    # ---- 查询 (edge → piper → espeak) ----
+    def find(self, text: str,
+             edge_params: dict | None = None,
+             piper_params: dict | None = None,
+             espeak_params: dict | None = None,
+             ) -> tuple[str, str] | None:
+        """返回 (engine, path) 或 None"""
+        if not self._enabled:
+            return None
+        param_map = {"edge": edge_params or {},
+                     "piper": piper_params or {},
+                     "espeak": espeak_params or {}}
+        for eng in _ENGINE_ORDER:
+            key = self.make_key(eng, text, **param_map[eng])
+            p = self._path(eng, key)
+            if os.path.exists(p) and os.path.getsize(p) > 0:
+                return eng, p
+        return None
+
+    # ---- 存储 ----
+    def store(self, engine: str, text: str, src_path: str, **params) -> str | None:
+        """把 src_path 复制进缓存目录, 返回缓存路径 (失败返回 None)"""
+        if not self._enabled or not os.path.exists(src_path):
+            return None
+        key = self.make_key(engine, text, **params)
+        dst = self._path(engine, key)
+        try:
+            if os.path.exists(dst) and os.path.getsize(dst) > 0:
+                return dst  # 已有, 不重复写
+            import shutil
+            shutil.copy2(src_path, dst)
+            self._maybe_gc()
+            return dst
+        except Exception as e:
+            print(f"[TTS Cache] store 失败 ({engine}): {e}")
+            return None
+
+    # ---- 淘汰: 总大小超限 → 删最久没访问的 ----
+    def _maybe_gc(self):
+        try:
+            total = 0
+            files = []
+            for root, _, names in os.walk(self._root):
+                for n in names:
+                    fp = os.path.join(root, n)
+                    try:
+                        sz = os.path.getsize(fp)
+                        total += sz
+                        files.append((os.path.getatime(fp), fp, sz))
+                    except OSError:
+                        pass
+            if total <= self._max_bytes or not files:
+                return
+            files.sort()  # atime 升序 → 最久没访问的在前
+            freed = 0
+            need_to_free = total - int(self._max_bytes * 0.7)  # 降到 70% 留余量
+            for atime, fp, sz in files:
+                if freed >= need_to_free:
+                    break
+                try:
+                    os.remove(fp)
+                    freed += sz
+                except OSError:
+                    pass
+            if freed:
+                print(f"[TTS Cache] 淘汰 {freed // 1024} KB, 剩余 {(total - freed) // 1024} KB")
+        except Exception:
+            pass
+
+
+# ============================================================================
+# TTSDriver
+# ============================================================================
+
 class TTSDriver:
     """语音合成"""
 
@@ -55,6 +169,15 @@ class TTSDriver:
         self._procs: list[subprocess.Popen] = []
         # 外部 stop 请求标记
         self._stop_requested = threading.Event()
+
+        # 文件缓存 (edge / piper / espeak)
+        self._cache = _TTSCache(
+            enabled=config.TTS_CACHE_ENABLED,
+            root_dir=config.TTS_CACHE_DIR,
+            max_mb=config.TTS_CACHE_MAX_MB,
+        )
+        if config.TTS_CACHE_ENABLED:
+            print(f"[TTS] 文件缓存: {config.TTS_CACHE_DIR} (上限 {config.TTS_CACHE_MAX_MB}MB)")
 
         if mode == "edge":
             self._init_edge()
@@ -174,14 +297,14 @@ class TTSDriver:
                     return False
                 if self._stop_requested.is_set():
                     return False
-                self._play_piper_wav(wav)
+                self._play_piper_wav(wav, text)
                 return True
             except Exception as e:
                 print(f"[TTS] piper 播放失败 ({e}), 改用 espeak")
                 self._piper_proc = None
                 return False
 
-    def _play_piper_wav(self, path: str):
+    def _play_piper_wav(self, path: str, text: str = ""):
         """原 wav 音调提升 (童声化) 后播放, 播完删除临时文件。童声转换 ffmpeg 也注册进 _procs"""
         rate = self._piper_rate
         pitch = config.PIPER_PITCH
@@ -213,6 +336,9 @@ class TTSDriver:
                 raise RuntimeError(err.decode(errors="replace").strip() or "ffmpeg 童声化失败")
             if self._stop_requested.is_set():
                 return
+            # 童声化成功 → 存进统一缓存 (piper 子目录), 再播放
+            if text and os.path.exists(kid):
+                self._cache.store("piper", text, kid, pitch=config.PIPER_PITCH)
             self._play_audio_file(kid)
         finally:
             for p in (path, kid):
@@ -290,6 +416,14 @@ class TTSDriver:
             return
         text = text[:100]
 
+        # ---- 先查缓存 (edge → piper → espeak 优先级) ----
+        cache_hit = self._cache.find(
+            text,
+            edge_params=dict(voice=config.TTS_VOICE, pitch=config.TTS_PITCH),
+            piper_params=dict(pitch=config.PIPER_PITCH),
+            espeak_params=dict(pitch="zh+f"),
+        )
+
         with self._speak_lock:
             self._stop_requested.clear()
             self._speaking.set()
@@ -297,6 +431,16 @@ class TTSDriver:
             try:
                 if self._stop_requested.is_set():
                     return
+
+                # ---- 缓存命中: 直接播放, 跳过合成 ----
+                if cache_hit and not self._stop_requested.is_set():
+                    eng, path = cache_hit
+                    if os.path.exists(path):
+                        _log("tts", f"[缓存·{eng}] {text[:40]}")
+                        self._play_audio_file(path)
+                        return
+
+                # ---- 缓存未命中: 按当前配置合成 ----
                 if self.mode == "edge":
                     # 云端童声 → 断网/超时降级本地 piper → 最后才用 espeak
                     if not self._speak_edge(text) and not self._speak_piper(text):
@@ -314,7 +458,8 @@ class TTSDriver:
                 self._speaking.clear()
             # 记录 TTS 耗时 (在 finally 之后, 确保 speaking 状态已清理)
             dt_ms = int((time.time() - t0) * 1000)
-            mode_used = self.mode + ("·被打断" if self._stop_requested.is_set() else "")
+            tag = ("缓存" if cache_hit else "") + self.mode
+            mode_used = tag + ("·被打断" if self._stop_requested.is_set() else "")
             _log("tts", f"[{mode_used}] {text[:40]} ({dt_ms}ms)")
 
     def is_speaking(self) -> bool:
@@ -374,6 +519,9 @@ class TTSDriver:
                     return False
             if self._stop_requested.is_set():
                 return False
+            # 合成成功 → 存进统一缓存 (edge 子目录)
+            self._cache.store("edge", text, mp3,
+                              voice=config.TTS_VOICE, pitch=config.TTS_PITCH)
             self._play_audio_file(mp3)
             return True
         except Exception as e:
@@ -421,44 +569,29 @@ class TTSDriver:
     # ========================================================================
     def _speak_espeak(self, text: str):
         # -v zh: 中文语音 (-v zh+m 男, -v zh+f 女), -s 速度
-        if not self._play_device:
-            try:
-                subprocess.run(["espeak", "-v", "zh+f", "-s", "150", text],
-                               timeout=30, capture_output=True)
-            except Exception as e:
-                print(f"[TTS] espeak 播放失败: {e}")
-            return
-        # 指定了设备: espeak 合成到 stdout, 再交给 aplay 输出到该设备
+        # 先合成到临时 wav → 存缓存 → 统一走 _play_audio_file 播放
+        tmp = os.path.join(tempfile.gettempdir(),
+                           f"petcar_espeak_{os.getpid()}_{id(self)}.wav")
         try:
-            espeak = subprocess.Popen(
+            result = subprocess.run(
                 ["espeak", "-v", "zh+f", "-s", "150", "--stdout", text],
-                stdout=subprocess.PIPE)
-            aplay = subprocess.Popen(["aplay", "-q", "-D", self._play_device],
-                                     stdin=espeak.stdout,
-                                     stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.PIPE)
-            espeak.stdout.close()
-            with self._procs_lock:
-                self._procs.extend([espeak, aplay])
-            try:
-                _, err = aplay.communicate(timeout=30)
-            except subprocess.TimeoutExpired:
-                aplay.kill()
-                espeak.kill()
-                raise
-            finally:
-                with self._procs_lock:
-                    for p in (espeak, aplay):
-                        try:
-                            self._procs.remove(p)
-                        except ValueError:
-                            pass
-            espeak.wait(timeout=5)
-            if aplay.returncode != 0:
-                print(f"[TTS] aplay 播放失败 ({self._play_device}): "
-                      f"{err.decode(errors='replace').strip()}")
+                stdout=open(tmp, "wb"), stderr=subprocess.PIPE,
+                timeout=30)
+            if result.returncode != 0 or not os.path.exists(tmp):
+                print(f"[TTS] espeak 合成失败")
+                return
+            if self._stop_requested.is_set():
+                return
+            # 合成成功 → 存缓存 (espeak 子目录)
+            self._cache.store("espeak", text, tmp, pitch="zh+f")
+            self._play_audio_file(tmp)
         except Exception as e:
             print(f"[TTS] espeak 播放失败: {e}")
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
     def _speak_pyttsx3(self, text: str):
         try:

@@ -34,6 +34,14 @@ def _log(kind: str, msg: str):
 class LLMBackend(ABC):
     """LLM 后端抽象基类"""
 
+    def ensure_ready(self, progress_cb=None, timeout: float = 30.0) -> bool:
+        """
+        确保后端可用 (默认 no-op)。
+        Ollama 需要启动进程 + 预加载模型; Doubao 等云端后端天然可用。
+        progress_cb(kind, msg) 可用于外层显示 loading 动画。
+        """
+        return True
+
     @abstractmethod
     def chat(self, messages: List[dict], tools: List[dict]) -> dict:
         """
@@ -52,7 +60,13 @@ class LLMBackend(ABC):
 # ============================================================================
 
 class OllamaBackend(LLMBackend):
-    """调用本地 Ollama HTTP API"""
+    """调用本地 Ollama HTTP API
+
+    懒加载设计:
+      - __init__ 不启动任何东西, 只存 host/model
+      - ensure_ready() 按需启动 ollama 进程 + 预加载模型到内存
+      - chat() 会自动 ensure_ready(), 但建议外层显式调一次以便显示 loading 动画
+    """
 
     def __init__(self, host: Optional[str] = None,
                  model: Optional[str] = None):
@@ -62,8 +76,135 @@ class OllamaBackend(LLMBackend):
         self.host = host
         self.model = model
         self._lock = threading.Lock()
-        print(f"[Ollama] 目标: {host} / {model}")
+        self._model_loaded = False       # 模型是否已加载到内存 (仅标记, 不代表 ollama 进程在跑)
+        self._ensuring = False           # ensure_ready 是否正在执行
+        print(f"[Ollama] 目标: {host} / {model} (lazy 模式, 切对话时加载)")
 
+    # ------------------------------------------------------------------
+    # ensure_ready: 确保 ollama 进程 + 模型都 ready
+    # ------------------------------------------------------------------
+    def ensure_ready(self, progress_cb=None, timeout: float = 30.0) -> bool:
+        """
+        确保 Ollama HTTP 服务可达 + 模型已预加载到内存。
+        面板/积木模式下不调用, 省内存省启动时间。
+        切 VOICE 模式时调用, 期间可通过 progress_cb 显示 loading 动画。
+
+        progress_cb(kind, msg) 可选:
+          - kind="alive"  → 进程已在跑
+          - kind="start"  → 正在启动 ollama 进程
+          - kind="wait"   → 等待 HTTP 就绪
+          - kind="model"  → 正在预加载模型
+          - kind="done"   → 全部就绪
+          - kind="error"  → 失败
+
+        返回 True=就绪, False=失败。
+        """
+        import requests as _req
+
+        # 并发保护: 如果已经在执行 ensure_ready, 等它完
+        with self._lock:
+            # 双重检查: 已经 ready 了直接返回
+            alive = self._check_alive()
+            if alive and self._model_loaded:
+                if progress_cb: progress_cb("done", "Ollama already ready")
+                return True
+
+            # 标记正在加载 (防止 chat() 又进来重复调用)
+            self._ensuring = True
+
+        try:
+            # Step 1: HTTP 可达?
+            if alive:
+                if progress_cb: progress_cb("alive", "Ollama 已在运行")
+            else:
+                if progress_cb: progress_cb("start", "正在启动 Ollama 服务...")
+                self._try_start_ollama()
+
+                if progress_cb: progress_cb("wait", "等待 Ollama HTTP 就绪...")
+                t0 = time.time()
+                ready = False
+                while time.time() - t0 < timeout:
+                    if self._check_alive():
+                        ready = True
+                        break
+                    time.sleep(1.0)
+                if not ready:
+                    if progress_cb: progress_cb("error", f"Ollama 启动超时 ({timeout}s)")
+                    _log("llm", "❌ Ollama 进程启动超时")
+                    return False
+
+            # Step 2: 模型预加载 (warmup — 第一次 /api/chat 会触发 ollama 把模型加载到内存)
+            if not self._model_loaded:
+                if progress_cb: progress_cb("model", f"正在预加载模型 {self.model}...")
+                warmup_timeout = 120.0  # 树莓派 0.5B 模型 ≈ 5-10s, 给够余量
+                try:
+                    # 用最小 payload 触发加载: 1 个 token 的 prompt, num_predict=1
+                    _req.post(
+                        f"{self.host}/api/chat",
+                        json={
+                            "model": self.model,
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "stream": False,
+                            "options": {"num_predict": 1},
+                        },
+                        timeout=warmup_timeout,
+                    )
+                    self._model_loaded = True
+                    print(f"[Ollama] 模型 {self.model} 已加载到内存")
+                    _log("llm", f"✅ Ollama 模型 {self.model} 加载完成")
+                except Exception as e:
+                    if progress_cb: progress_cb("error", f"模型加载失败: {e}")
+                    print(f"[Ollama] 模型加载失败: {e}")
+                    _log("llm", f"❌ Ollama 模型加载失败: {e}")
+                    return False
+
+            if progress_cb: progress_cb("done", "Ollama 就绪!")
+            return True
+
+        finally:
+            with self._lock:
+                self._ensuring = False
+
+    # ------------------------------------------------------------------
+    # 内部辅助
+    # ------------------------------------------------------------------
+    def _check_alive(self) -> bool:
+        """GET /api/tags 看 ollama HTTP 是否可达"""
+        import requests as _req
+        try:
+            r = _req.get(f"{self.host}/api/tags", timeout=2)
+            return r.status_code == 200
+        except Exception:
+            return False
+
+    def _try_start_ollama(self):
+        """尝试通过 systemctl start ollama 拉起进程 (树莓派场景)"""
+        import subprocess as _sp
+        try:
+            # 先看 systemd 服务是否存在
+            rc = _sp.run(["systemctl", "start", "ollama"], capture_output=True, timeout=10)
+            if rc.returncode == 0:
+                print("[Ollama] systemctl start ollama 成功")
+                return
+            # 可能没 systemd 或服务名不同, 试试直接跑 binary
+            print(f"[Ollama] systemctl start 失败 ({rc.stderr.decode(errors='replace').strip()}), 尝试直接启动")
+        except FileNotFoundError:
+            print("[Ollama] 无 systemctl, 尝试直接启动 ollama serve")
+        except Exception as e:
+            print(f"[Ollama] systemctl 异常: {e}")
+
+        # 兜底: 直接 ollama serve (后台)
+        try:
+            _sp.Popen(
+                ["ollama", "serve"],
+                stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
+                start_new_session=True,
+            )
+            print("[Ollama] ollama serve 后台已启动")
+        except Exception as e:
+            print(f"[Ollama] 直接启动也失败: {e}")
+
+    # ------------------------------------------------------------------
     def chat(self, messages: List[dict], tools: List[dict]) -> dict:
         import requests
         url = f"{self.host}/api/chat"

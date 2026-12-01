@@ -36,9 +36,8 @@ from petcar import config
 _STAGE_PROGRESS = {
     "starting":        5,
     "connecting":     25,
-    "waiting_whisper": 40,
-    "loading_skills":  65,
-    "loading_llm":     85,
+    "waiting_whisper": 45,
+    "loading_skills":  75,
     "ready":          100,
 }
 
@@ -100,8 +99,7 @@ async function poll(){{
       connecting:'加载基础模块...',
       waiting_whisper:'等待语音服务就绪...',
       loading_skills:'注册技能...',
-      loading_llm:'连接 Ollama LLM...',
-      ready:'就绪！'
+      ready:'就绪!'
     }};
     document.getElementById('stage').textContent = zh[j.stage] || j.stage || '';
     if(j.ready){{
@@ -235,7 +233,9 @@ def _connect_all() -> dict:
     sm.register(EmoteSkill(emotion))
     sm.register(ExpressSkill(action_player))
 
-    _set_stage("loading_llm")
+    # LLM 后端 now lazy: __init__ 只存配置, 不启动 ollama 进程/加载模型
+    # 真正的 ensure_ready 在 VoiceIO.start() 切 VOICE 模式时触发
+    print("[Init] 创建 LLM backend (lazy, 切对话模式时加载)...")
     llm = create_llm_backend()
     chat = ChatAgent(backend=llm, mood_engine=mood, skill_manager=sm)
 
@@ -485,10 +485,12 @@ def main():
             # 只有显式加 --voice 参数时才直接 start (保持向后兼容)
             if args.voice and not args.flask:
                 print("\n按 Enter 开始语音交互, 'quit' 退出\n")
-                m["voice"].start()
-                try:
-                    while m["voice"]._running: time.sleep(0.5)
-                except KeyboardInterrupt: pass
+                if not m["voice"].start():
+                    print("❌ 语音模式启动失败 (LLM 未就绪)")
+                else:
+                    try:
+                        while m["voice"]._running: time.sleep(0.5)
+                    except KeyboardInterrupt: pass
             elif run_flask:
                 print("\n默认 PANEL 模式, VoiceIO 就绪但未启动 —— 在面板点 '🎙 语音' 切换即可\n")
                 try:

@@ -55,15 +55,78 @@ class VoiceIO:
         self._thread: Optional[threading.Thread] = None
         self._last_spoken = ""
 
-    def start(self):
-        """后台线程启动"""
+    def start(self) -> bool:
+        """
+        启动语音交互循环。
+        如果配置的是本地 Ollama 且进程/模型还没就绪, 这里会先加载 (带 loading 动画)。
+        返回 True=成功启动, False=LLM 未就绪导致启动失败。
+        """
         if self._running:
-            return
+            return True
+
+        # --- LLM 懒加载: 切 VOICE 模式时才 ensure_ready ---
+        # 注意: 本地指令 (摇头/点头/拍照等) 不依赖 LLM, 但既然用户显式切了对话模式,
+        # 默认就是想跟 LLM 聊天, 这里统一加载一次。
+        if self.chat and getattr(self.chat, 'backend', None):
+            backend_name = type(self.chat.backend).__name__
+            _log("voice", f"🎙 正在启动语音模式, 后端={backend_name}")
+
+            # 只有 Ollama 需要等待 (Doubao 云端 API 立即返回 True)
+            if backend_name == "OllamaBackend":
+                _log("voice", "⏳ 本地 LLM 懒加载中...")
+                print("[VoiceIO] 本地 Ollama 未就绪, 正在加载...")
+
+                # --- loading 动画 ---
+                if self.emotion:
+                    self.emotion.set_emotion("thinking")
+                    self.emotion.start_think(duration=30.0)
+                    self.emotion.text_bubble("Loading LLM...", duration=30.0)
+
+                def _progress(kind: str, msg: str):
+                    """把 ensure_ready 的进度转发到 OLED + 日志"""
+                    labels = {
+                        "alive":  "Ollama OK",
+                        "start":  "Start Ollama...",
+                        "wait":   "Wait HTTP...",
+                        "model":  "Load model...",
+                        "done":   "LLM Ready!",
+                        "error":  "LLM Error!",
+                    }
+                    label = labels.get(kind, msg[:20])
+                    if self.emotion:
+                        self.emotion.text_bubble(label, duration=5.0)
+                    _log("llm", f"⏳ {label} ({msg})")
+                    print(f"[Ollama] {label}: {msg}")
+
+                ready = self.chat.ensure_backend_ready(progress_cb=_progress)
+
+                if not ready:
+                    _log("voice", "❌ LLM 加载失败, 语音模式无法启动")
+                    print("[VoiceIO] ❌ LLM 加载失败, 语音模式无法启动")
+                    if self.emotion:
+                        self.emotion.set_emotion("sad")
+                        self.emotion.text_bubble("LLM failed", duration=3.0)
+                    time.sleep(1)
+                    self._running = False
+                    return False
+
+                # 加载完清掉 loading
+                if self.emotion:
+                    self.emotion.clear_text()
+                    self.emotion.set_emotion("happy")
+                    self.emotion.text_bubble("LLM OK!", duration=1.5)
+                _log("voice", "✅ LLM 已就绪, 语音模式启动")
+            else:
+                # Doubao 或其他云端后端: ensure_ready 立即返回, 不用等
+                _log("voice", f"LLM 后端 {backend_name}, 无本地加载, 直接启动")
+
+        # --- 正式启动语音循环线程 ---
         self._running = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
         print("[VoiceIO] 已启动")
         _log("voice", "语音主循环已启动")
+        return True
 
     def stop(self):
         self._running = False
