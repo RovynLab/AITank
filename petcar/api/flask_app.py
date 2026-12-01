@@ -620,6 +620,24 @@ def create_app(chat=None, emotion=None, mecanum=None, ptz=None, camera=None,
     def health():
         return jsonify({"ok": True, "time": time.time()})
 
+    # ========== /api/debug/perception (临时诊断, 不做 owner 检查) ==========
+    @app.route("/api/debug/perception")
+    def debug_perception():
+        snap = {}
+        needed = []
+        running = False
+        if block_service is not None:
+            bs = block_service
+            running = bs.is_running()
+            if running:
+                snap = bs.runtime.perception.snapshot()
+                needed = list(bs.runtime.perception.needed_colors())
+        return jsonify({
+            "block_service_running": running,
+            "needed_colors": needed,
+            "snapshot": snap,
+        })
+
     # ========== /api/blocks/view (前端视图锁) ==========
     # 积木页视频活跃 → 中控面板自动关闭自己的视频, 省带宽/CPU
     @app.route("/api/blocks/view", methods=["GET", "POST"])

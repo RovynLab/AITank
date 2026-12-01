@@ -185,6 +185,9 @@ class PerceptionCache:
             self._warn(f"识别模块不可用: {e}")
             detect_tennis_ball = detect_color_blob = cc = None
 
+        # colors_out 跨帧保留 miss 状态, 实现迟滞
+        colors_out: dict[str, dict] = {}
+
         while self._running:
             try:
                 cam = self.camera
@@ -213,8 +216,13 @@ class PerceptionCache:
                           if detect_tennis_ball else False)
 
                 # 按需颜色检测
-                colors_out: dict[str, dict] = {}
+                # colors_out 跨帧保留: miss 状态需要累积, 不能每次清空
+                # _apply_color_sample 会把上一帧的 miss 加 1, 实现迟滞效果
                 needed = self.needed_colors()
+                # 不在 needed 里的颜色 key 清掉 (下次可能又需要, _color_entry() 兜底)
+                stale_keys = [k for k in colors_out if k not in needed]
+                for k in stale_keys:
+                    del colors_out[k]
                 if detect_color_blob and cc:
                     for key in needed:
                         cfg = cc.get_cfg(key)
