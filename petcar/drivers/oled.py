@@ -355,7 +355,17 @@ class OLEDDriver:
         self._draw.rectangle([0, 0, W, H], fill=0)
 
     def present(self):
-        self.device.display(self._image)
+        """把 _image 推到 OLED，带重试 (I2C 总线偶尔 Errno 5)"""
+        last_err = None
+        for attempt in range(3):
+            try:
+                self.device.display(self._image)
+                return
+            except (OSError, IOError) as e:
+                last_err = e
+                if attempt < 2:
+                    time.sleep(0.01 * (attempt + 1))  # 10ms / 20ms 退避
+        print(f"[OLED] present() 重试 3 次失败: {last_err}")
 
     def show_expression(self, emotion_name: str):
         face = EXPRESSIONS.get(emotion_name, EXPRESSIONS["neutral"])

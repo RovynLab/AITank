@@ -145,12 +145,19 @@ class EmotionEngine:
         while self._running:
             t0 = time.time()
 
-            self._tick()
+            try:
+                self._tick()
+                self._render()
+            except (OSError, IOError) as e:
+                # I2C 总线偶尔出 Errno 5, 睡 100ms 继续
+                print(f"[EmotionEngine] I2C 错误: {e}, 继续 ...")
+                time.sleep(0.1)
+            except Exception as e:
+                print(f"[EmotionEngine] 渲染异常: {e}, 继续 ...")
+                import traceback
+                traceback.print_exc()
+                time.sleep(0.5)
 
-            # 渲染
-            self._render()
-
-            # 帧间隔
             dt = time.time() - t0
             if dt < frame_interval:
                 time.sleep(frame_interval - dt)

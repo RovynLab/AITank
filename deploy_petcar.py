@@ -21,7 +21,10 @@ import paramiko
 from scp import SCPClient
 
 # ---------- 连接 ----------
-HOST = "10.1.1.112"
+# 板子 IP: 通过环境变量 PETCAR_HOST 覆盖, 默认 10.1.1.116
+#   $env:PETCAR_HOST="10.1.1.xxx"   # PowerShell
+#   set PETCAR_HOST=10.1.1.xxx      # CMD
+HOST = os.environ.get("PETCAR_HOST", "10.1.1.116")
 USER = "pi"
 PASS = "raspberrypi"          # 如果 sudo 密码不同也没关系, pip 和 ollama 都不需要 sudo
 LOCAL_ROOT = r"e:\work\AITank"
